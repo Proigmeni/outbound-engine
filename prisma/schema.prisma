@@ -1,0 +1,575 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────── Enums ─────────────────────────
+
+enum ClientStatus {
+  ONBOARDING
+  ACTIVE
+  PAUSED
+  CHURNED
+}
+
+enum OwnershipType {
+  MANAGED
+  BYO
+}
+
+enum InfraStatus {
+  PENDING
+  WARMING
+  ACTIVE
+  PAUSED
+  RETIRED
+}
+
+enum MailboxProvider {
+  GOOGLE_WORKSPACE
+  MICROSOFT_365
+  OTHER
+}
+
+enum PauseReason {
+  BOUNCE_RATE
+  AUTH_FAILURE
+  DNS_FAILURE
+  MANUAL
+}
+
+enum SuppressionType {
+  EMAIL
+  DOMAIN
+}
+
+enum SuppressionReason {
+  CLIENT_EXCLUSION
+  UNSUBSCRIBE
+  NOT_INTERESTED
+  HARD_BOUNCE
+  MANUAL
+}
+
+enum CampaignStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  COMPLETED
+  ARCHIVED
+}
+
+enum LeadSource {
+  CSV
+  SCRAPER
+  APOLLO
+  MANUAL
+}
+
+enum LeadStatus {
+  NEW
+  SUPPRESSED
+  INVALID
+  VERIFIED
+  DISQUALIFIED
+  QUALIFIED
+  RESEARCHED
+  ENROLLED
+  BOUNCED
+  DO_NOT_CONTACT
+}
+
+enum VerificationStatus {
+  UNVERIFIED
+  VALID
+  INVALID
+  CATCH_ALL
+  RISKY
+  UNKNOWN
+}
+
+enum EnrollmentStatus {
+  DRAFTING
+  ACTIVE
+  HELD
+  REPLIED
+  BOUNCED
+  UNSUBSCRIBED
+  COMPLETED
+  CANCELLED
+}
+
+enum DraftStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  SENT
+}
+
+enum SentEmailStatus {
+  SENDING
+  SENT
+  FAILED
+  UNCERTAIN
+  BOUNCED
+}
+
+enum InboundType {
+  REPLY
+  BOUNCE
+  AUTO_REPLY
+  UNMATCHED
+}
+
+enum ReplyClassification {
+  INTERESTED
+  OUT_OF_OFFICE
+  NOT_INTERESTED
+  UNSUBSCRIBE
+  OTHER
+}
+
+enum AuditActorType {
+  OPERATOR
+  SYSTEM
+}
+
+enum HandoffStatus {
+  NOT_REQUIRED
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+// ───────────────────────── Tenant ─────────────────────────
+
+model Client {
+  id                   String       @id @default(uuid()) @db.Uuid
+  name                 String
+  slug                 String       @unique
+  status               ClientStatus @default(ONBOARDING)
+  websiteUrl           String?
+  offer                String       @db.Text
+  icpCriteria          Json // deterministic rules + free-text ICP for the LLM scorer
+  senderPersona        Json // name, role, tone, signature
+  forwardingEmail      String?
+  forwardingWebhookUrl String?
+  webhookSecretEnc     String? // AES-256-GCM envelope, same format as Mailbox credentials
+  timezone             String       @default("UTC") // IANA; defines the client's "midnight"
+  requireDraftApproval Boolean      @default(true)
+  createdAt            DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime     @updatedAt @db.Timestamptz(3)
+
+  domains         Domain[]
+  mailboxes       Mailbox[]
+  mailboxStats    MailboxDailyStat[]
+  suppressions    SuppressionEntry[]
+  campaigns       Campaign[]
+  sequenceSteps   SequenceStep[]
+  leads           Lead[]
+  enrollments     CampaignEnrollment[]
+  drafts          EmailDraft[]
+  sentEmails      SentEmail[]
+  inboundMessages InboundMessage[]
+  auditLogs       AuditLog[]
+}
+
+// ───────────────────── Sending infrastructure ─────────────────────
+
+model Domain {
+  id              String        @id @default(uuid()) @db.Uuid
+  clientId        String        @db.Uuid
+  name            String        @unique // globally unique: a domain can never belong to two clients
+  ownershipType   OwnershipType
+  status          InfraStatus   @default(PENDING)
+  pauseReason     PauseReason?
+  infraProvider   String        @default("manual") // InfraProviderAdapter key: manual | icemail | ...
+  providerRef     String? // provider-side tenant / order id
+  redirectUrl     String? // expected 301 target (client's main site)
+  dkimSelector    String?
+  spfOk           Boolean       @default(false)
+  dkimOk          Boolean       @default(false)
+  dmarcOk         Boolean       @default(false)
+  mxOk            Boolean       @default(false)
+  redirectOk      Boolean       @default(false)
+  dnsReport       Json? // last full check result incl. missing/expected records
+  dnsCheckedAt    DateTime?     @db.Timestamptz(3)
+  providerPayload Json?
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
+
+  client    Client    @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  mailboxes Mailbox[]
+
+  @@unique([id, clientId]) // target for tenant-safe composite FKs
+  @@index([clientId, status])
+}
+
+model Mailbox {
+  id          String          @id @default(uuid()) @db.Uuid
+  clientId    String          @db.Uuid
+  domainId    String          @db.Uuid
+  email       String          @unique
+  displayName String
+  provider    MailboxProvider
+  status      InfraStatus     @default(PENDING)
+  pauseReason PauseReason?
+  pausedAt    DateTime?       @db.Timestamptz(3)
+
+  smtpHost   String
+  smtpPort   Int
+  smtpSecure Boolean @default(true)
+  imapHost   String
+  imapPort   Int     @default(993)
+  username   String
+
+  // AES-256-GCM envelope over JSON { smtpPassword, imapPassword }
+  credCiphertext String // base64
+  credIv         String // base64, 12 bytes, unique per encryption
+  credAuthTag    String // base64, 16 bytes
+  credKeyVersion Int    @default(1) // selects CREDENTIAL_KEY_V{n}; enables rotation
+
+  dailyQuota      Int       @default(30)
+  warmupStartedAt DateTime? @db.Timestamptz(3)
+  warmupEndsAt    DateTime? @db.Timestamptz(3)
+  activatedAt     DateTime? @db.Timestamptz(3)
+
+  // Throttle state (source of truth for jitter; not BullMQ)
+  lastSentAt      DateTime? @db.Timestamptz(3)
+  nextAvailableAt DateTime? @db.Timestamptz(3)
+
+  // IMAP cursor per polled folder: { "INBOX": { uidValidity, lastUid }, ... } with both values as decimal strings
+  imapCursors  Json?
+  lastPolledAt DateTime? @db.Timestamptz(3)
+  authFailures Int       @default(0)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  client          Client               @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  domain          Domain               @relation(fields: [domainId, clientId], references: [id, clientId], onDelete: Restrict)
+  dailyStats      MailboxDailyStat[]
+  enrollments     CampaignEnrollment[]
+  sentEmails      SentEmail[]
+  inboundMessages InboundMessage[]
+
+  @@unique([id, clientId])
+  @@index([clientId, status, nextAvailableAt]) // scheduler pool query
+  @@index([status, lastPolledAt]) // IMAP fan-out
+  @@index([domainId])
+}
+
+/// Addition: one row per mailbox per local day (client timezone).
+/// Replaces a bare counter + midnight-reset cron; also feeds the bounce-rate breaker.
+model MailboxDailyStat {
+  id          String   @id @default(uuid()) @db.Uuid
+  clientId    String   @db.Uuid
+  mailboxId   String   @db.Uuid
+  day         DateTime @db.Date
+  sentCount   Int      @default(0)
+  bounceCount Int      @default(0)
+  replyCount  Int      @default(0)
+
+  client  Client  @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  mailbox Mailbox @relation(fields: [mailboxId, clientId], references: [id, clientId], onDelete: Cascade)
+
+  @@unique([mailboxId, day])
+  @@index([clientId, day])
+}
+
+// ───────────────────────── Suppression ─────────────────────────
+
+model SuppressionEntry {
+  id           String            @id @default(uuid()) @db.Uuid
+  clientId     String            @db.Uuid
+  type         SuppressionType
+  value        String // lower-cased email, or registrable domain
+  reason       SuppressionReason
+  note         String?
+  sourceLeadId String?           @db.Uuid
+  createdAt    DateTime          @default(now()) @db.Timestamptz(3)
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Restrict)
+
+  @@unique([clientId, type, value])
+}
+
+// ───────────────────────── Campaigns ─────────────────────────
+
+model Campaign {
+  id              String         @id @default(uuid()) @db.Uuid
+  clientId        String         @db.Uuid
+  name            String
+  status          CampaignStatus @default(DRAFT)
+  timezone        String // IANA; falls back to Client.timezone at creation
+  sendDays        Int[]          @default([1, 2, 3, 4, 5]) // ISO weekday numbers
+  windowStartMin  Int            @default(540) // minutes after local midnight (09:00)
+  windowEndMin    Int            @default(1020) // 17:00
+  dailySendCap    Int? // optional campaign-level cap on top of mailbox quotas
+  requireApproval Boolean        @default(true)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(3)
+
+  client      Client               @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  steps       SequenceStep[]
+  enrollments CampaignEnrollment[]
+
+  @@unique([id, clientId])
+  @@unique([clientId, name])
+  @@index([status])
+}
+
+model SequenceStep {
+  id           String   @id @default(uuid()) @db.Uuid
+  clientId     String   @db.Uuid
+  campaignId   String   @db.Uuid
+  stepNumber   Int // 1 = initial email
+  delayDays    Int      @default(0) // business days after the previous step
+  instructions String   @db.Text // per-step guidance for the LLM drafter
+  maxWords     Int      @default(125)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+
+  client   Client       @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  campaign Campaign     @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Cascade)
+  drafts   EmailDraft[]
+
+  @@unique([campaignId, stepNumber])
+  @@unique([id, clientId])
+}
+
+// ───────────────────────── Leads ─────────────────────────
+
+model Lead {
+  id             String     @id @default(uuid()) @db.Uuid
+  clientId       String     @db.Uuid
+  email          String // normalised: trimmed + lower-cased
+  emailDomain    String
+  firstName      String?
+  lastName       String?
+  title          String?
+  companyName    String?
+  companyDomain  String?
+  companyWebsite String?
+  linkedinUrl    String?
+  industry       String?
+  timezone       String?
+  source         LeadSource
+  importBatchId  String?    @db.Uuid
+  status         LeadStatus @default(NEW)
+  statusReason   String?
+
+  verificationStatus   VerificationStatus @default(UNVERIFIED)
+  verificationProvider String?
+  verifiedAt           DateTime?          @db.Timestamptz(3)
+
+  icpRulesPassed Boolean?
+  icpScore       Float? // 0..1 from the LLM relevance pass
+  icpReason      String?
+
+  researchMarkdown String?   @db.Text
+  researchedAt     DateTime? @db.Timestamptz(3)
+
+  rawPayload          Json? // original row / API object from the ingestion adapter
+  verificationPayload Json?
+  researchPayload     Json? // scraped pages, URLs, fetch metadata
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  client          Client               @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  enrollments     CampaignEnrollment[]
+  sentEmails      SentEmail[]
+  inboundMessages InboundMessage[]
+
+  @@unique([clientId, email]) // per-client dedupe
+  @@unique([id, clientId])
+  @@index([clientId, status])
+  @@index([clientId, emailDomain])
+  @@index([clientId, importBatchId])
+}
+
+/// Addition: a lead's position in a campaign's sequence. Owns "what is due",
+/// "halt on reply", "OOO +7 days", and the pinned sending mailbox.
+model CampaignEnrollment {
+  id            String           @id @default(uuid()) @db.Uuid
+  clientId      String           @db.Uuid
+  campaignId    String           @db.Uuid
+  leadId        String           @db.Uuid
+  mailboxId     String?          @db.Uuid // pinned when step 1 is dispatched; follow-ups reuse it
+  status        EnrollmentStatus @default(DRAFTING)
+  statusReason  String?
+  nextStep      Int              @default(1)
+  nextSendAt    DateTime?        @db.Timestamptz(3) // null = nothing scheduled
+  lastSentAt    DateTime?        @db.Timestamptz(3)
+  repliedAt     DateTime?        @db.Timestamptz(3)
+  rootMessageId String? // Message-ID of step 1; head of the References chain
+  createdAt     DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime         @updatedAt @db.Timestamptz(3)
+
+  client          Client           @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  campaign        Campaign         @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  lead            Lead             @relation(fields: [leadId, clientId], references: [id, clientId], onDelete: Restrict)
+  mailbox         Mailbox?         @relation(fields: [mailboxId, clientId], references: [id, clientId], onDelete: Restrict)
+  drafts          EmailDraft[]
+  sentEmails      SentEmail[]
+  inboundMessages InboundMessage[]
+
+  @@unique([campaignId, leadId])
+  @@unique([id, clientId])
+  @@index([clientId, status, nextSendAt]) // scheduler "due" query
+  @@index([mailboxId, status])
+  @@index([leadId])
+}
+
+// ───────────────────────── Outbound ─────────────────────────
+
+model EmailDraft {
+  id              String      @id @default(uuid()) @db.Uuid
+  clientId        String      @db.Uuid
+  enrollmentId    String      @db.Uuid
+  sequenceStepId  String?     @db.Uuid
+  stepNumber      Int
+  subject         String? // null on follow-ups: they inherit "Re: <step 1 subject>"
+  bodyText        String      @db.Text
+  status          DraftStatus @default(PENDING_APPROVAL)
+  llmProvider     String?
+  llmModel        String?
+  promptVersion   String?
+  llmPayload      Json? // prompt inputs, raw completion, token usage
+  reviewedBy      String?
+  reviewedAt      DateTime?   @db.Timestamptz(3)
+  rejectionReason String?
+  createdAt       DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime    @updatedAt @db.Timestamptz(3)
+
+  client       Client             @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  enrollment   CampaignEnrollment @relation(fields: [enrollmentId, clientId], references: [id, clientId], onDelete: Cascade)
+  sequenceStep SequenceStep?      @relation(fields: [sequenceStepId, clientId], references: [id, clientId], onDelete: Restrict)
+  sentEmail    SentEmail?
+
+  @@unique([enrollmentId, stepNumber]) // regenerate = update in place
+  @@unique([id, clientId])
+  @@index([clientId, status, createdAt]) // approval queue
+}
+
+model SentEmail {
+  id           String          @id @default(uuid()) @db.Uuid
+  clientId     String          @db.Uuid
+  enrollmentId String          @db.Uuid
+  leadId       String          @db.Uuid
+  mailboxId    String          @db.Uuid
+  draftId      String?         @unique @db.Uuid
+  stepNumber   Int
+  status       SentEmailStatus @default(SENDING)
+
+  messageId  String   @unique // generated by us BEFORE the SMTP call
+  inReplyTo  String?
+  references String[]
+  fromEmail  String
+  toEmail    String
+  subject    String
+  bodyText   String   @db.Text // snapshot of exactly what was sent
+
+  attempts     Int       @default(0)
+  smtpResponse String?
+  errorCode    String?
+  errorMessage String?
+  claimedAt    DateTime  @default(now()) @db.Timestamptz(3)
+  sentAt       DateTime? @db.Timestamptz(3)
+  bouncedAt    DateTime? @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @db.Timestamptz(3)
+
+  client          Client             @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  enrollment      CampaignEnrollment @relation(fields: [enrollmentId, clientId], references: [id, clientId], onDelete: Restrict)
+  lead            Lead               @relation(fields: [leadId, clientId], references: [id, clientId], onDelete: Restrict)
+  mailbox         Mailbox            @relation(fields: [mailboxId, clientId], references: [id, clientId], onDelete: Restrict)
+  draft           EmailDraft?        @relation(fields: [draftId, clientId], references: [id, clientId], onDelete: Restrict)
+  inboundMessages InboundMessage[]
+
+  @@unique([enrollmentId, stepNumber]) // the idempotency key
+  @@unique([id, clientId])
+  @@unique([draftId, clientId])
+  @@index([clientId, mailboxId, sentAt])
+  @@index([clientId, leadId])
+  @@index([status, claimedAt]) // reconciler sweep for stuck SENDING / UNCERTAIN
+}
+
+// ───────────────────────── Inbound ─────────────────────────
+
+model InboundMessage {
+  id           String  @id @default(uuid()) @db.Uuid
+  clientId     String  @db.Uuid
+  mailboxId    String  @db.Uuid
+  sentEmailId  String? @db.Uuid
+  enrollmentId String? @db.Uuid
+  leadId       String? @db.Uuid
+
+  imapFolder      String // UIDs are per folder; replies to cold email often land in Spam/Junk
+  imapUidValidity BigInt
+  imapUid         BigInt // unsigned 32-bit on the wire
+  messageId       String?
+  inReplyTo       String?
+  references      String[]
+  fromEmail       String
+  subject         String?
+  bodyText        String?  @db.Text
+  rawHeaders      Json?
+  receivedAt      DateTime @db.Timestamptz(3)
+
+  type                  InboundType
+  bounceIsHard          Boolean?
+  bounceDiagnostic      String?
+  classification        ReplyClassification?
+  classificationScore   Float?
+  classificationPayload Json?
+  processedAt           DateTime?            @db.Timestamptz(3)
+
+  handoffStatus   HandoffStatus @default(NOT_REQUIRED)
+  handoffAttempts Int           @default(0)
+  handoffAt       DateTime?     @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  client     Client              @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  mailbox    Mailbox             @relation(fields: [mailboxId, clientId], references: [id, clientId], onDelete: Restrict)
+  sentEmail  SentEmail?          @relation(fields: [sentEmailId, clientId], references: [id, clientId], onDelete: Restrict)
+  enrollment CampaignEnrollment? @relation(fields: [enrollmentId, clientId], references: [id, clientId], onDelete: Restrict)
+  lead       Lead?               @relation(fields: [leadId, clientId], references: [id, clientId], onDelete: Restrict)
+
+  @@unique([mailboxId, imapFolder, imapUidValidity, imapUid]) // poll dedupe
+  @@index([clientId, type, receivedAt])
+  @@index([clientId, handoffStatus])
+  @@index([enrollmentId])
+  @@index([messageId])
+}
+
+// ───────────────────────── Audit ─────────────────────────
+
+/// Append-only record of every state change and operator action.
+/// Never updated or deleted by application code; never contains credentials.
+model AuditLog {
+  id         String         @id @default(uuid()) @db.Uuid
+  clientId   String?        @db.Uuid // null only for system-wide events
+  actorType  AuditActorType
+  actorId    String? // operator id / API key id, or worker name for SYSTEM
+  action     String // dotted verb, e.g. "mailbox.paused", "draft.approved", "lead.suppressed"
+  entityType String // "Mailbox", "Domain", "Lead", "EmailDraft", ...
+  entityId   String?        @db.Uuid
+  reason     String? // e.g. "BOUNCE_RATE 5.1% over 7d (n=98)"
+  before     Json? // changed fields only, redacted
+  after      Json?
+  metadata   Json? // jobId, requestId, ip, etc.
+  createdAt  DateTime       @default(now()) @db.Timestamptz(3)
+
+  client Client? @relation(fields: [clientId], references: [id], onDelete: Restrict)
+
+  @@index([clientId, createdAt])
+  @@index([entityType, entityId, createdAt])
+  @@index([action, createdAt])
+}

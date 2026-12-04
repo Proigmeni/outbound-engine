@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { RawLead } from '../../adapters/lead-source/types.js';
 import { inTenantTx, type Tenant } from '../../db/tenant.js';
 import type { Prisma } from '../../generated/prisma/client.js';
-import { PreconditionError } from '../../lib/errors.js';
+import { NotFoundError, PreconditionError } from '../../lib/errors.js';
 import { recordAudit, type Actor } from '../audit/index.js';
 import { findSuppressedLeads } from '../suppression/index.js';
 import { normalizeLead, type NormalizedLead } from './normalize.js';
@@ -32,11 +32,18 @@ export interface ImportResult {
 export async function ingestLeads(
   t: Tenant,
   batches: AsyncIterable<RawLead[]> | Iterable<RawLead[]>,
-  opts: { source: LeadSource; importBatchId?: string },
+  opts: { source: LeadSource; importBatchId?: string; targetCampaignId?: string },
   actor: Actor,
 ): Promise<ImportResult> {
   const client = await t.db.client.findFirstOrThrow({ select: { status: true } });
   if (client.status === 'CHURNED') throw new PreconditionError('Cannot import leads for a churned client');
+  if (opts.targetCampaignId) {
+    const campaign = await t.db.campaign.findUnique({ where: { id: opts.targetCampaignId }, select: { status: true } });
+    if (!campaign) throw new NotFoundError('Campaign');
+    if (campaign.status === 'COMPLETED' || campaign.status === 'ARCHIVED') {
+      throw new PreconditionError(`Cannot target a ${campaign.status} campaign`);
+    }
+  }
 
   const importBatchId = opts.importBatchId ?? randomUUID();
   const result: ImportResult = {
@@ -90,6 +97,7 @@ export async function ingestLeads(
         timezone: l.timezone,
         source: opts.source,
         importBatchId,
+        targetCampaignId: opts.targetCampaignId ?? null,
         status: 'NEW' as const,
         ...(l.raw !== undefined ? { rawPayload: l.raw as Prisma.InputJsonValue } : {}),
       })),

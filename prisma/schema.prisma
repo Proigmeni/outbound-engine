@@ -39,6 +39,7 @@ enum PauseReason {
   BOUNCE_RATE
   AUTH_FAILURE
   DNS_FAILURE
+  SENDER_REFUSED
   MANUAL
 }
 
@@ -314,9 +315,10 @@ model Campaign {
   createdAt       DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime       @updatedAt @db.Timestamptz(3)
 
-  client      Client               @relation(fields: [clientId], references: [id], onDelete: Restrict)
-  steps       SequenceStep[]
-  enrollments CampaignEnrollment[]
+  client        Client               @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  steps         SequenceStep[]
+  enrollments   CampaignEnrollment[]
+  targetedLeads Lead[]               @relation("LeadTargetCampaign")
 
   @@unique([id, clientId])
   @@unique([clientId, name])
@@ -345,23 +347,25 @@ model SequenceStep {
 // ───────────────────────── Leads ─────────────────────────
 
 model Lead {
-  id             String     @id @default(uuid()) @db.Uuid
-  clientId       String     @db.Uuid
-  email          String // normalised: trimmed + lower-cased
-  emailDomain    String
-  firstName      String?
-  lastName       String?
-  title          String?
-  companyName    String?
-  companyDomain  String?
-  companyWebsite String?
-  linkedinUrl    String?
-  industry       String?
-  timezone       String?
-  source         LeadSource
-  importBatchId  String?    @db.Uuid
-  status         LeadStatus @default(NEW)
-  statusReason   String?
+  id               String     @id @default(uuid()) @db.Uuid
+  clientId         String     @db.Uuid
+  email            String // normalised: trimmed + lower-cased
+  emailDomain      String
+  firstName        String?
+  lastName         String?
+  title            String?
+  companyName      String?
+  companyDomain    String?
+  companyWebsite   String?
+  linkedinUrl      String?
+  industry         String?
+  timezone         String?
+  source           LeadSource
+  importBatchId    String?    @db.Uuid
+  /// Campaign to join automatically once the lead is researched (set at import).
+  targetCampaignId String?    @db.Uuid
+  status           LeadStatus @default(NEW)
+  statusReason     String?
 
   verificationStatus   VerificationStatus @default(UNVERIFIED)
   verificationProvider String?
@@ -382,6 +386,7 @@ model Lead {
   updatedAt DateTime @updatedAt @db.Timestamptz(3)
 
   client          Client               @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  targetCampaign  Campaign?            @relation("LeadTargetCampaign", fields: [targetCampaignId, clientId], references: [id, clientId], onDelete: Restrict)
   enrollments     CampaignEnrollment[]
   sentEmails      SentEmail[]
   inboundMessages InboundMessage[]
@@ -391,6 +396,7 @@ model Lead {
   @@index([clientId, status])
   @@index([clientId, emailDomain])
   @@index([clientId, importBatchId])
+  @@index([targetCampaignId])
 }
 
 /// Addition: a lead's position in a campaign's sequence. Owns "what is due",
@@ -405,6 +411,9 @@ model CampaignEnrollment {
   statusReason  String?
   nextStep      Int              @default(1)
   nextSendAt    DateTime?        @db.Timestamptz(3) // null = nothing scheduled
+  /// Set by the send tick when a mailbox slot is reserved and a send job queued;
+  /// cleared when the job claims it or the reservation is released.
+  reservedAt    DateTime?        @db.Timestamptz(3)
   lastSentAt    DateTime?        @db.Timestamptz(3)
   repliedAt     DateTime?        @db.Timestamptz(3)
   rootMessageId String? // Message-ID of step 1; head of the References chain
@@ -422,6 +431,7 @@ model CampaignEnrollment {
   @@unique([campaignId, leadId])
   @@unique([id, clientId])
   @@index([clientId, status, nextSendAt]) // scheduler "due" query
+  @@index([reservedAt]) // stranded-reservation sweep
   @@index([mailboxId, status])
   @@index([leadId])
 }

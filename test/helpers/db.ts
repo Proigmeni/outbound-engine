@@ -1,12 +1,12 @@
-import { PrismaPg } from '@prisma/adapter-pg';
-import { PrismaClient } from '../../src/generated/prisma/client.js';
+import { createPrismaClient } from '../../src/db/client.js';
+import type { PrismaClient } from '../../src/generated/prisma/client.js';
 import { scopeToClient } from '../../src/db/tenant.js';
 import { testDatabaseUrl } from './env.js';
 
 let client: PrismaClient | undefined;
 
 export function testDb(): PrismaClient {
-  client ??= new PrismaClient({ adapter: new PrismaPg({ connectionString: testDatabaseUrl() }) });
+  client ??= createPrismaClient(testDatabaseUrl());
   return client;
 }
 

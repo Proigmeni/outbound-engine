@@ -153,6 +153,8 @@ export async function deleteCampaign(t: Tenant, campaignId: string, actor: Actor
         enrollments,
       });
     }
+    // Leads targeted at this campaign by an import simply lose the target.
+    await db.lead.updateMany({ where: { targetCampaignId: campaignId }, data: { targetCampaignId: null } });
     await db.campaign.delete({ where: { id: campaignId } });
     await recordAudit(db, {
       actor,
@@ -166,12 +168,19 @@ export async function deleteCampaign(t: Tenant, campaignId: string, actor: Actor
 
 // ───────────────────────── Sequence steps ─────────────────────────
 
-function assertStructureEditable(status: CampaignStatus): void {
+/** Drafts reference their step, so the step list is frozen once anything is enrolled. */
+async function assertStructureEditable(db: Tenant['db'], campaignId: string, status: CampaignStatus): Promise<void> {
   if (status !== 'DRAFT') {
     throw new PreconditionError(
       'Steps can only be added, removed or replaced while the campaign is DRAFT; edit step content instead',
       { status },
     );
+  }
+  const enrollments = await db.campaignEnrollment.count({ where: { campaignId } });
+  if (enrollments > 0) {
+    throw new PreconditionError('Steps cannot be added, removed or replaced once leads are enrolled; edit step content instead', {
+      enrollments,
+    });
   }
 }
 
@@ -180,7 +189,7 @@ export async function replaceSteps(t: Tenant, campaignId: string, steps: StepInp
   validateStepDelays(steps.map((s) => s.delayDays));
   return inTenantTx(t, async ({ db, clientId }) => {
     const campaign = await loadCampaign(db, campaignId);
-    assertStructureEditable(campaign.status);
+    await assertStructureEditable(db, campaignId, campaign.status);
     await db.sequenceStep.deleteMany({ where: { campaignId } });
     await db.sequenceStep.createMany({
       data: steps.map((s, i) => ({ ...s, clientId, campaignId, stepNumber: i + 1 })),
@@ -201,7 +210,7 @@ export async function replaceSteps(t: Tenant, campaignId: string, steps: StepInp
 export async function addStep(t: Tenant, campaignId: string, step: StepInput, actor: Actor) {
   return inTenantTx(t, async ({ db, clientId }) => {
     const campaign = await loadCampaign(db, campaignId);
-    assertStructureEditable(campaign.status);
+    await assertStructureEditable(db, campaignId, campaign.status);
     if (campaign.steps.length >= MAX_STEPS) {
       throw new PreconditionError(`A campaign has at most ${MAX_STEPS} steps`);
     }
@@ -246,7 +255,7 @@ export async function updateStep(t: Tenant, campaignId: string, stepNumber: numb
 export async function deleteStep(t: Tenant, campaignId: string, stepNumber: number, actor: Actor): Promise<void> {
   await inTenantTx(t, async ({ db }) => {
     const campaign = await loadCampaign(db, campaignId);
-    assertStructureEditable(campaign.status);
+    await assertStructureEditable(db, campaignId, campaign.status);
     const step = campaign.steps.find((s) => s.stepNumber === stepNumber);
     if (!step) throw new NotFoundError('Sequence step');
 

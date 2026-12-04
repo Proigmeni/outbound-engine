@@ -10,7 +10,7 @@ import {
 } from '../queues/index.js';
 import { db } from '../db/client.js';
 import { depsFromEnv } from '../deps.js';
-import { buildProcessors } from './processors.js';
+import { buildProcessors, hasMaintenanceTask } from './processors.js';
 
 /**
  * Worker entrypoint. One process runs one group (WORKER_GROUP), so sending,
@@ -45,7 +45,10 @@ async function main(): Promise<void> {
     return worker;
   });
 
-  if (group === 'all' || group === 'scheduler') await registerSchedules();
+  // Only schedule what this build can process; leftovers from earlier deploys are removed.
+  if (group === 'all' || group === 'scheduler') {
+    await registerSchedules((s) => processors[s.queue] !== undefined && (s.queue !== 'maintenance' || hasMaintenanceTask(s.name)));
+  }
   logger.info({ group, queues: names }, 'workers started');
 
   const shutdown = async (signal: string) => {

@@ -49,10 +49,16 @@ export function getQueue<N extends QueueName>(name: N): Queue<JobPayloads[N]> {
   return queue as unknown as Queue<JobPayloads[N]>;
 }
 
-/** Idempotent: safe to call on every scheduler start. */
-export async function registerSchedules(): Promise<void> {
+/**
+ * Idempotent: safe to call on every scheduler start. Only schedules accepted by
+ * `include` are registered (e.g. those whose queue has a processor yet); any other
+ * scheduler left over from an earlier deploy is removed.
+ */
+export async function registerSchedules(include: (s: (typeof SCHEDULES)[number]) => boolean = () => true): Promise<void> {
   for (const s of SCHEDULES) {
-    await getQueue(s.queue).upsertJobScheduler(s.id, { every: s.everyMs }, { name: s.name, data: {} });
+    const queue = getQueue(s.queue);
+    if (include(s)) await queue.upsertJobScheduler(s.id, { every: s.everyMs }, { name: s.name, data: {} });
+    else await queue.removeJobScheduler(s.id);
   }
 }
 

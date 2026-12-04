@@ -319,10 +319,10 @@ describe('pipeline sweep and operator endpoints', () => {
     // updatedAt is set by Prisma on write; pin it for the test.
     await testDb().$executeRaw`UPDATE "Lead" SET "updatedAt" = "createdAt" WHERE "clientId" = ${c.id}::uuid`;
 
-    expect(await sweepLeadPipeline(testDb(), deps)).toEqual({ verify: 1, score: 1 });
+    expect(await sweepLeadPipeline(testDb(), deps)).toMatchObject({ verify: 1, score: 1 });
     expect(deps.jobs.take(QUEUES.leadVerify)).toEqual([{ clientId: c.id, leadIds: [stuckNew.id] }]);
     expect(deps.jobs.take(QUEUES.leadIcpScore)).toEqual([{ clientId: c.id, leadId: stuckVerified.id }]);
-    expect(await sweepLeadPipeline(testDb(), deps)).toEqual({ verify: 0, score: 0 });
+    expect(await sweepLeadPipeline(testDb(), deps)).toMatchObject({ verify: 0, score: 0 });
   });
 
   it('requeue re-queues every NEW and VERIFIED lead of one client only', async () => {
@@ -331,7 +331,7 @@ describe('pipeline sweep and operator endpoints', () => {
     await makeLead(testDb(), { clientId: a.id, status: 'NEW' });
     await makeLead(testDb(), { clientId: b.id, status: 'NEW' });
     const res = await api.call('POST', `/clients/${a.id}/leads/requeue`);
-    expect(res.json()).toEqual({ verify: 1, score: 0 });
+    expect(res.json()).toMatchObject({ verify: 1, score: 0 });
     expect(deps.jobs.take(QUEUES.leadVerify).map((j) => j.clientId)).toEqual([a.id]);
   });
 

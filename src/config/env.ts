@@ -20,6 +20,8 @@ const schema = z.object({
   VERIFIER_PROVIDER: z.enum(['mock', 'millionverifier']).default('mock'),
   VERIFIER_API_KEY: z.string().optional(),
   NOTIFIER: z.enum(['log', 'mock']).default('log'),
+  /** Sent on research fetches and matched against robots.txt groups. */
+  RESEARCH_USER_AGENT: z.string().min(3).default('OutboundResearchBot/1.0'),
 });
 
 export type Env = z.infer<typeof schema>;

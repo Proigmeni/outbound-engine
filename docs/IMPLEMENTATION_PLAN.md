@@ -67,21 +67,33 @@ leads never reach drafting.
 
 ## M5 — Research and drafting
 
-- [ ] Website fetcher (homepage and `/about`) with timeouts, size limits, robots handling and
+- [x] Website fetcher (homepage and `/about`) with timeouts, size limits, robots handling and
       SSRF protection (block private and link-local addresses); HTML to Markdown.
-- [ ] Enrollment creation for qualified, researched leads.
-- [ ] Drafter: step 1 under the word limit plus all follow-up steps; plain text only.
-- [ ] Approval endpoints: list pending, approve, reject, edit, regenerate.
+- [x] Enrollment creation for qualified, researched leads (automatic via an import's
+      `?campaignId=`, or by hand).
+- [x] Drafter: step 1 under the word limit plus all follow-up steps; plain text only.
+- [x] Approval endpoints: list pending, approve, bulk approve, reject, edit, regenerate.
 
 Accept: drafts over the word limit are regenerated or rejected, never stored as approved; the
 enrollment becomes `ACTIVE` only when step 1 is approved.
 
 ## M6 — Scheduling and sending
 
-- [ ] Send-window and business-day calculation in the campaign timezone.
-- [ ] `send-tick` with the transactional reservation described in ARCHITECTURE.md.
-- [ ] Send worker: execution-time re-checks, claim, threading headers, finalise.
-- [ ] Error-class retry policy and the `send-reconciler`.
+Before starting: run Redis (`npm run db:up`); this is the first milestone that needs it.
+
+- [x] Send-window and business-day calculation in the campaign timezone.
+- [x] Append `senderPersona.signature` (if set) to every body at send time; drafts exclude it.
+- [x] A step whose draft is not APPROVED when due holds the enrollment (no send) until it is.
+- [x] Read the draft inside the send claim transaction, so an operator edit cannot race the send.
+- [x] `send-tick` with the transactional reservation described in ARCHITECTURE.md.
+- [x] Send worker: execution-time re-checks, claim, threading headers, finalise.
+- [x] Error-class retry policy and the `send-reconciler` (stranded reservations, stuck SENDING
+      rows, UNCERTAIN resolution through the Sent folder).
+- [x] Operator endpoints: sent-email list, enrollment cancel.
+
+Verified end to end with real processes: API + worker on Redis, the scheduler's own tick, and a
+local SMTP server over STARTTLS with login (one email delivered, Message-ID matching the row).
+`ImapFlowReader.findInSent` is implemented but has not run against a real IMAP server (M8).
 
 Accept, each as a test:
 - running the same send job twice sends exactly once;

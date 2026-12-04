@@ -68,7 +68,17 @@ All routes need the `x-api-key` header; `x-operator: <name>` labels audit rows. 
 | `POST /clients/:clientId/leads/import` | CSV body (`Content-Type: text/csv`, ≤20k rows / 25 MB) or JSON `{ leads }`; returns counts and the first 100 row errors |
 | `GET /clients/:clientId/leads`, `GET …/leads/:leadId` | list `?status&importBatchId&q` (no payloads); one lead in full |
 | `GET /clients/:clientId/leads/stats` | count per status |
-| `POST /clients/:clientId/leads/requeue` | re-queue NEW and VERIFIED leads |
+| `POST /clients/:clientId/leads/requeue` | re-queue unfinished pipeline work (verify, score, research, enroll, draft) |
+| `POST /clients/:clientId/leads/import?campaignId=` | new leads join that campaign once researched |
+| `GET`, `POST /clients/:clientId/campaigns/:campaignId/enrollments` | list (`?status`); enroll RESEARCHED leads by `leadIds` or `importBatchId` |
+| `GET /clients/:clientId/drafts`, `GET …/drafts/:draftId` | review queue (`?status&campaignId&enrollmentId`) with lead context and live validation `issues` |
+| `POST …/drafts/:draftId/approve`, `POST …/drafts/approve` | approve one / many (`{ draftIds }`); re-validates |
+| `POST …/drafts/:draftId/reject` | `{ reason }` |
+| `PATCH …/drafts/:draftId` | `{ subject?, bodyText?, approve? }`; must pass validation |
+| `POST …/drafts/:draftId/regenerate` | `{ guidance? }` |
+| `GET /clients/:clientId/sent-emails` | `?status&campaignId&enrollmentId&mailboxId` |
+| `POST …/campaigns/:campaignId/enrollments/:enrollmentId/cancel` | `{ reason }`; releases a pending reservation |
+| `POST /clients/:clientId/sent-emails/:sentEmailId/resolve` | `{ sent, reason? }` for an UNCERTAIN send, after checking the mailbox |
 
 Suppression values are stored normalised: lower-case emails, and registrable domains via
 the Public Suffix List (`eu.acme.co.uk` → `acme.co.uk`), which match every subdomain address.
@@ -98,8 +108,7 @@ Consumer mail providers (gmail.com, outlook.com, …) are refused as domain entr
    mailboxes. A mailbox is eligible to send only when it is `ACTIVE` and its domain is
    `ACTIVE`; pausing a domain does not rewrite its mailboxes' statuses.
 5. **Lead pipeline** — see § Lead pipeline below.
-6. **Research and drafting** — scrape homepage and `/about`, convert to Markdown, then the LLM
-   drafts step 1 (under 125 words, plain text) and every follow-up step in one go.
+6. **Research, enrollment and drafting** — see § Research and drafting below.
 7. **Approval** — drafts are `PENDING_APPROVAL` or `APPROVED` depending on
    `Campaign.requireApproval`. The enrollment moves `DRAFTING → ACTIVE` when step 1 is
    approved. A follow-up is only sent if its own draft is approved.
@@ -147,6 +156,62 @@ OpenAI-compatible chat completions endpoint (`LLM_BASE_URL`, `LLM_MODEL`; set
 `LLM_JSON_MODE=none` where JSON mode is not documented, e.g. Gemini); replies are validated
 against a Zod schema with one repair round-trip.
 
+## Research and drafting
+
+```
+lead-icp-score ─QUALIFIED─► lead-research ─RESEARCHED─► (target campaign?) enroll ─► draft-generate
+```
+
+**Research** fetches the company's homepage and `/about` (falling back to `/about-us`) through
+`SafeWebFetcher`:
+
+- **SSRF protection.** Only http/https on ports 80/443, no credentials in URLs. IP-literal
+  hosts are checked directly. Hostnames are checked inside the socket's DNS lookup, so the
+  address vetted is the address connected to (no DNS-rebinding window), on every redirect.
+  Blocked: loopback, RFC 1918, link-local (cloud metadata), CGNAT, multicast, documentation and
+  reserved ranges, IPv6 ULA/link-local, and IPv4 embedded in IPv6.
+- **Limits.** 10 s timeouts, 3 MB per page (real homepages run to ~2 MB, mostly inline
+  styles before the text), at most 3 redirects, uncompressed bodies requested.
+- **Robots.** robots.txt is honoured (RFC 9309: a 4xx means no rules; a 5xx or an unreachable
+  file means "do not crawl").
+
+Pages become compact Markdown (title, meta description, visible text; navigation, scripts,
+forms, images and link targets removed; 6,000 characters per page). Research is reused for
+other leads at the same company for 30 days. Timeouts, network errors and 5xx responses are
+retried through the queue's attempts; after the last attempt, or for a site that refuses us
+(e.g. a 403 from bot protection, seen on 1 of 5 real company sites tested), the lead becomes
+`RESEARCHED` without Markdown. Its drafts are then always held for human review, even in an
+auto-approving campaign.
+
+**Enrollment.** `POST …/leads/import?campaignId=` stores a target campaign on new leads
+(`Lead.targetCampaignId`); once researched they join it automatically. Otherwise
+`POST …/campaigns/:campaignId/enrollments` with `leadIds` or `importBatchId` enrolls
+`RESEARCHED` leads. Enrolling creates a `DRAFTING` enrollment, marks the lead `ENROLLED` and
+queues drafting. Once a campaign has enrollments its step list is frozen (content stays
+editable), because drafts reference their step.
+
+**Drafting** writes the whole sequence in one LLM call so it reads as one thread. Every step
+is validated (`src/modules/drafting/validate.ts`):
+
+- within the step's `maxWords`;
+- plain text: no HTML, no links, no unfilled placeholders, no "Subject:" line;
+- step 1 has a one-line subject (≤ 80 characters, not all capitals); follow-ups have none and
+  are sent as "Re: <subject>" in the same thread.
+
+Failures go back to the model once with the list of problems. A step that still fails is
+stored `REJECTED` (`rejectionReason: auto: …`), never approved, even when the campaign
+auto-approves. The same validation runs on every approval and every operator edit, so nothing
+that breaks the rules can become `APPROVED`. The prompt marks prospect data and website text
+as untrusted. Drafts exclude the persona's signature; it is appended at send time.
+
+**Approval.** Approving step 1 activates the enrollment (`ACTIVE`, `nextSendAt = now`; the
+scheduler applies the send window). Editing, rejecting or regenerating step 1 before it is
+sent moves the enrollment back to `DRAFTING`. Drafts of a step already sent, or of a sequence
+that has ended, cannot change.
+
+The stuck-work sweep also re-queues `QUALIFIED` leads (research), `RESEARCHED` leads with a
+target campaign (enrollment), and `DRAFTING` enrollments without drafts.
+
 ## Sending
 
 ### Scheduling (the `send-tick`, every minute)
@@ -162,36 +227,54 @@ not touch its campaigns' statuses; the tick and the send worker both check
 3. Step 1 sends are assigned round-robin, least-recently-used mailbox first, and the mailbox
    is pinned on the enrollment. Follow-ups always use the pinned mailbox, because a reply
    header from a different sender breaks the thread.
-4. Per mailbox, in one transaction with the mailbox row locked: set
-   `nextAvailableAt = now + random(4–11 min)`, increment today's `sentCount`, and clear the
-   enrollment's `nextSendAt`.
-5. After the transaction commits, enqueue one `email-send` job per reservation.
+4. Per pair, one transaction of three conditional writes (any failing rolls back):
+   `nextAvailableAt = now + random(4–11 min)` only if the mailbox is free now; today's
+   `sentCount + 1` only if under `dailyQuota` (an upsert with a `WHERE`); and
+   `reservedAt = now` on the enrollment only if it is still due and unreserved. Concurrent
+   ticks serialise on these rows, so quotas and jitter windows cannot be overshot.
+5. After the transaction commits, enqueue one `email-send` job per reservation (job id
+   `send_<enrollmentId>_<step>`).
+
+A step whose draft is not `APPROVED` is skipped until it is. The optional
+`Campaign.dailySendCap` counts the last 24 hours of claimed sends plus pending reservations.
+Before pairing, the tick sets enrollments pinned to a `PAUSED` or `RETIRED` mailbox to `HELD`,
+and resumes `HELD` ones whose mailbox and domain are `ACTIVE` again. Send windows use the
+campaign's time zone; `Lead.timezone` is not used in v1.
 
 Consequences: at most one outstanding send per mailbox, quotas cannot be overshot by
 concurrent ticks, and there are no long-delayed jobs to find and cancel when a lead replies
 or a mailbox is paused.
 
-**Releasing a reservation** means: decrement today's `sentCount` for that mailbox and set the
-enrollment's `nextSendAt = now` so the next tick picks it up again. For a step 1 send the
+**Releasing a reservation** means: clear `reservedAt`, decrement today's `sentCount` for that
+mailbox and set the enrollment's `nextSendAt = now` so the next tick picks it up again. For a step 1 send the
 mailbox pin is also cleared, so another mailbox can take it. This happens whenever a send
 ends without delivering (`TRANSIENT` retries exhausted, `AUTH`, `SENDER_REFUSED`, reconciler
 verdict `FAILED`).
 
 **Stranded-reservation sweep.** The enqueue can fail after the commit, Redis can lose a job,
 or a job can exhaust its attempts on a non-SMTP error and be removed. The `send-reconciler`
-job therefore also finds `ACTIVE` enrollments with `nextSendAt` null, no `SentEmail` row for
-`nextStep`, and `updatedAt` older than 15 minutes, and releases their reservations.
+job (every 5 minutes) releases any reservation (`reservedAt`) older than 15 minutes. The tick
+pages through due enrollments oldest first, so blocked ones (unapproved draft, busy pin,
+capped campaign) never starve newer sendable ones. A stale
+job that runs later is harmless: it finds nothing reserved, or the step already sent.
 
 ### The send worker
 
-1. Re-check at execution time: client and campaign still `ACTIVE`, enrollment still `ACTIVE`,
-   lead not suppressed, mailbox still `ACTIVE`. Dropping queued jobs is not what halts a sequence; this check is.
-2. Claim: insert `SentEmail` with status `SENDING` and a `Message-ID` we generate. The unique
-   `(enrollmentId, stepNumber)` constraint makes a second claim fail.
-3. Send over SMTP. Follow-ups set `In-Reply-To` to the previous step's `Message-ID` and
+1. Claim, in one transaction: re-check client and campaign `ACTIVE`, enrollment `ACTIVE` at this
+   step, lead not suppressed or bounced (else the enrollment is `CANCELLED`), mailbox and domain
+   `ACTIVE`, the pin unchanged, and the step's draft `APPROVED` (read here, so an edit cannot
+   race the send). Then write the `SentEmail` row as `SENDING` with a `Message-ID` we generate
+   and a snapshot of exactly what is sent, and clear both `reservedAt` and `nextSendAt` (in
+   flight: the tick cannot offer it again while the send, its retries or the reconciler
+   decide the outcome). The unique
+   `(enrollmentId, stepNumber)` row is what prevents a double send. Dropping queued jobs is not
+   what halts a sequence; these checks are.
+2. Send over SMTP, outside any transaction. The body is the draft plus the persona's
+   signature, if set. Follow-ups set `In-Reply-To` to the previous step's `Message-ID` and
    `References` to the whole chain, with subject `Re: <step 1 subject>`.
-4. Finalise: mark `SENT`, mark the draft `SENT`, advance `nextStep`, and set `nextSendAt` from
-   the next step's `delayDays`, or mark the enrollment `COMPLETED`.
+3. Record: mark the row and the draft `SENT`, advance `nextStep`, and set `nextSendAt` to the
+   next step's `delayDays` sending days later (`addSendDays`), or mark the enrollment
+   `COMPLETED`.
 
 Retries, by `SmtpSendError.kind`:
 
@@ -204,14 +287,22 @@ in `test/unit/smtp-transport.test.ts`.
 |---|---|---|
 | `TRANSIENT` | any 4xx, or a network failure while connecting or logging in | retry (3 attempts, exponential from 2 min); the row goes back to `FAILED` then `SENDING` on the next attempt — update, never insert |
 | `RECIPIENT_REJECTED` | 5xx on `RCPT TO` | no retry; hard bounce, lead `BOUNCED`, enrollment `BOUNCED`, counts toward the bounce rate |
-| `SENDER_REFUSED` | any other 5xx (`MAIL FROM` / `DATA`: sending limit, policy or content block) | no retry; not the lead's fault — release the reservation, pause the mailbox (`MANUAL`, reason recorded) and alert; does not count as a bounce |
+| `SENDER_REFUSED` | any other 5xx (`MAIL FROM` / `DATA`: sending limit, policy or content block) | no retry; not the lead's fault — pause the mailbox (`SENDER_REFUSED`), alert, release the quota unit but keep the pin, so the enrollment is `HELD` with that mailbox (a refused message must not hop from mailbox to mailbox pausing each one); does not count as a bounce |
 | `AUTH` | login failed (530/534/535) | no retry; pause the mailbox (`AUTH_FAILURE`), alert, release the reservation |
 | `UNCERTAIN` | a network failure once the send phase began, or anything unrecognised | no retry; row marked `UNCERTAIN` for the reconciler |
 
-A worker that starts and finds an existing `SENDING` row (a crash mid-send) marks it
-`UNCERTAIN` and stops. The `send-reconciler` maintenance job resolves `UNCERTAIN` rows by
-looking for the `Message-ID` in the mailbox's Sent folder: found → `SENT`, not found after a
-grace period → `FAILED` and the enrollment is rescheduled.
+A claim that finds an existing `SENDING` row (a crash mid-send) marks it `UNCERTAIN` and
+stops; the reconciler also marks `SENDING` rows older than 10 minutes `UNCERTAIN`. It resolves
+`UNCERTAIN` rows by looking for the `Message-ID` in the mailbox's Sent folder (found by its
+`\Sent` special-use flag): found → `SENT` and the sequence continues; not found after 30
+minutes → `FAILED` and the step is released, but only if the same lookup first finds an
+earlier known-`SENT` message from that mailbox (a positive control). If the folder cannot be
+read, or the control fails or does not exist, the row stays `UNCERTAIN`, the operator is
+alerted once, and `POST …/sent-emails/:id/resolve` `{ sent }` settles it by hand: never
+resent on a guess. A `FAILED` current step whose BullMQ retry never ran is released after 30
+minutes. A retry after `FAILED` reuses the same row (a new
+`Message-ID` only if the mailbox changed). In BullMQ, only `TRANSIENT` failures are rethrown
+for a retry; every other outcome ends the job (`UnrecoverableError` or a normal return).
 
 ## Inbound
 

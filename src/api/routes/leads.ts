@@ -15,6 +15,7 @@ const MAX_IMPORT_BYTES = 25 * 1024 * 1024;
 /**
  * /clients/:clientId/leads. Import accepts a CSV body (Content-Type: text/csv) or
  * JSON `{ leads: [...] }`; new leads are queued for verification and scoring.
+ * `?campaignId=` makes new leads join that campaign automatically once researched.
  */
 export const leadRoutes: FastifyPluginAsync<TenantRouteOptions> = async (app, { deps }) => {
   app.post('/leads/import', { bodyLimit: MAX_IMPORT_BYTES }, async (req, reply) => {
@@ -28,7 +29,13 @@ export const leadRoutes: FastifyPluginAsync<TenantRouteOptions> = async (app, { 
     }
     if (isCsv && (req.body as string).trim() === '') throw new ValidationError('The CSV body is empty');
 
-    const { insertedIds, ...result } = await ingestLeads(t, batches, { source: isCsv ? 'CSV' : 'MANUAL' }, req.actor);
+    const { campaignId } = parse(z.object({ campaignId: z.uuid().optional() }), req.query, 'query');
+    const { insertedIds, ...result } = await ingestLeads(
+      t,
+      batches,
+      { source: isCsv ? 'CSV' : 'MANUAL', ...(campaignId ? { targetCampaignId: campaignId } : {}) },
+      req.actor,
+    );
     // The leads are stored either way; if the queue is down, the pipeline sweep picks them up later.
     let queued = true;
     try {

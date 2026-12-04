@@ -10,7 +10,7 @@ import { toMailboxDto, type MailboxDto } from './dto.js';
 import type { AddMailboxInput, InfraStatusInput, RotateCredentialsInput, UpdateMailboxInput } from './schemas.js';
 
 type InfraStatus = 'PENDING' | 'WARMING' | 'ACTIVE' | 'PAUSED' | 'RETIRED';
-type PauseReason = 'BOUNCE_RATE' | 'AUTH_FAILURE' | 'DNS_FAILURE' | 'MANUAL';
+type PauseReason = 'BOUNCE_RATE' | 'AUTH_FAILURE' | 'DNS_FAILURE' | 'SENDER_REFUSED' | 'MANUAL';
 
 export const WARMUP_DAYS = 14;
 const DAY_MS = 24 * 60 * 60 * 1000;

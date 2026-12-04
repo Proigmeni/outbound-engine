@@ -32,7 +32,9 @@ migrated automatically, then truncated before every test. Build fixtures with th
 - Node 22+, TypeScript 7, ESM with `NodeNext`: relative imports need the `.js` extension.
 - **Prisma 7** — pinned; do not upgrade to 8. The datasource URL is in `prisma.config.ts`.
   The client is generated to `src/generated/prisma` (git-ignored) and connects through
-  `@prisma/adapter-pg`. Import from `src/db/client.ts`.
+  `@prisma/adapter-pg`. Import from `src/db/client.ts`, and build any other client with
+  `createPrismaClient()`: it pins the session to UTC, which the adapter needs to read
+  `timestamptz` correctly (`test/integration/timezone.test.ts`).
 - **BullMQ 6** — no `repeat` option (use `upsertJobScheduler`), no `QueueScheduler`,
   `ioredis` is an explicit dependency. Job ids must not contain `:` or be all digits.
   Rate limiting is global per queue only. Check `node_modules/bullmq/dist/esm/**/*.d.ts`

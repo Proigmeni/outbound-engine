@@ -19,7 +19,9 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:validate": "prisma validate",
-    "postinstall": "prisma generate"
+    "postinstall": "prisma generate",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",
@@ -33,12 +35,14 @@
     "pg": "^8.23.1",
     "pino": "^10.4.0",
     "prisma": "^7.10.1",
+    "tldts": "^7.6.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
+    "smtp-server": "^3.21.9",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

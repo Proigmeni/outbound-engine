@@ -13,35 +13,39 @@ mock every adapter.
 
 ## M1 — Foundations
 
-- [ ] Integration test harness: test database setup/teardown, factories for each model.
-- [ ] `audit` module: `record(tx, {...})`, always called inside the caller's transaction.
-- [ ] Tenant-scoped data access helper so module code cannot issue an unscoped query.
-- [ ] API plumbing: Zod request validation, pagination convention, error mapping.
-- [ ] `notifier` adapter: mock plus a log-only implementation.
+- [x] Integration test harness: test database setup/teardown, factories for each model.
+- [x] `audit` module: `recordAudit(tx, {...})`, always called inside the caller's transaction.
+- [x] Tenant-scoped data access helper so module code cannot issue an unscoped query.
+- [x] API plumbing: Zod request validation, pagination convention, error mapping.
+- [x] `notifier` adapter: mock plus a log-only implementation.
 
 Accept: a test proves a row for client A is not readable or writable through client B's scope.
 
 ## M2 — Clients, suppression, campaigns
 
-- [ ] CRUD for clients, campaigns and sequence steps.
-- [ ] Suppression list CRUD and bulk import; values normalised (lower-case email,
+- [x] CRUD for clients, campaigns and sequence steps.
+- [x] Suppression list CRUD and bulk import; values normalised (lower-case email,
       registrable domain).
-- [ ] `suppression.isSuppressed(clientId, email)` checking both email and domain entries.
+- [x] `suppression.isSuppressed(clientId, email)` checking both email and domain entries
+      (plus `findSuppressed` for batches, used by the lead pipeline).
 
 Accept: suppression is per client; the same address can be suppressed for one client and not
 another.
 
 ## M3 — Domain and mailbox registry
 
-- [ ] `ManualInfraAdapter` and an `IcemailAdapter` stub that throws `NotImplementedError`.
-- [ ] Admin endpoints to add domains and mailboxes (`MANAGED` via the adapter, `BYO` via the
+- [x] `ManualInfraAdapter` and an `IcemailAdapter` stub that throws `NotImplementedError`.
+- [x] Admin endpoints to add domains and mailboxes (`MANAGED` via the adapter, `BYO` via the
       onboarding endpoint). Credentials sealed before insert; never returned by any endpoint.
-- [ ] BYO onboarding verifies SMTP and IMAP logins through the adapters before saving.
-- [ ] DNS verifier: SPF, DKIM (by selector), DMARC, MX, 301 redirect. Returns the missing or
+- [x] Onboarding verifies SMTP and IMAP logins through the adapters before saving (every
+      mailbox, not only BYO).
+- [x] DNS verifier: SPF, DKIM (by selector), DMARC, MX, 301 redirect. Returns the missing or
       wrong records.
-- [ ] Lifecycle state machine with the DNS gate and warmup gate; `warmup-promotion` and
+- [x] Lifecycle state machine with the DNS gate and warmup gate; `warmup-promotion` and
       `dns-recheck` maintenance jobs.
-- [ ] `nodemailer` and `imapflow` adapter implementations, each with a mock.
+- [x] `nodemailer` adapter (send + verify, with error classification) and `imapflow` adapter
+      (verify), each with a mock. IMAP polling and the Sent-folder lookup are deferred to M7
+      (and M6 for the reconciler), where they can be tested against a sandbox mailbox.
 
 Accept: a mailbox cannot leave `PENDING` with failing DNS; a `MANAGED` mailbox cannot become
 `ACTIVE` before `warmupEndsAt`; credentials do not appear in logs, API responses or audit rows.
@@ -49,7 +53,9 @@ Accept: a mailbox cannot leave `PENDING` with failing DNS; a `MANAGED` mailbox c
 ## M4 — Lead pipeline
 
 - [ ] CSV lead source; scraper and Apollo adapters as interface-conforming stubs.
-- [ ] Import: normalise, dedupe on `(clientId, email)`, drop suppressed leads.
+- [ ] Import: normalise, dedupe on `(clientId, email)`, drop suppressed leads. Match DOMAIN
+      suppressions against `Lead.companyDomain` (registrable) as well as the email domain: an
+      excluded customer's employee may use an address on another domain.
 - [ ] Local syntax and MX check, then the bulk verifier (mock plus one real provider).
 - [ ] ICP stage 1 (deterministic rules from `Client.icpCriteria`) and stage 2 (LLM score).
 - [ ] LLM adapter: mock plus one real provider, structured output validated with Zod.
@@ -82,14 +88,18 @@ Accept, each as a test:
   jitter window;
 - follow-ups use the pinned mailbox and carry correct `In-Reply-To` and `References`;
 - with one mailbox paused, new leads flow to the client's other mailboxes;
-- a reservation whose job never runs is released by the sweep, and the quota unit returns.
+- a reservation whose job never runs is released by the sweep, and the quota unit returns;
+- a `SENDER_REFUSED` failure pauses the mailbox and releases the enrollment without marking
+  the lead bounced or counting toward the bounce rate.
 
 ## M7 — Inbound, classification, handoff
 
 - [ ] `imap-fanout` and `imap-poll` with per-folder cursors, including the spam folder.
 - [ ] Bounce (DSN) parser and thread matcher.
 - [ ] Reply handling: halt first, then classify; out-of-office reschedule; suppression.
-- [ ] Handoff to the client's email and/or signed webhook, with retries.
+- [ ] Handoff to the client's email and/or signed webhook, with retries. The webhook signing
+      secret is generated server-side here and sealed into `Client.webhookSecretEnc`
+      (not accepted from operators in M2).
 - [ ] `bounce-breaker` job and the `HELD` / resume behaviour for pinned enrollments.
 
 Accept: a reply stops all further steps even if a send job is already queued; the breaker
@@ -99,6 +109,7 @@ does not trip below the minimum sample; a paused mailbox is still polled.
 
 - [ ] Sandbox e2e (MailSlurp or AgentMail): send, reply, bounce; confirm `Message-ID` is
       preserved and threads hold.
-- [ ] Verify the Microsoft 365 basic-auth situation and record the outcome in ARCHITECTURE.md.
+- [x] Verify the Microsoft 365 basic-auth situation and record the outcome in ARCHITECTURE.md
+      (done in M3: not supported without OAuth).
 - [ ] Graceful shutdown under load; Redis reconnect; stuck-job handling.
 - [ ] Operator read endpoints: per-mailbox health, per-campaign funnel, audit log query.

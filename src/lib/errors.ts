@@ -34,3 +34,10 @@ export class NotImplementedError extends AppError {
     super(`${what} is not implemented yet`, 501, 'NOT_IMPLEMENTED');
   }
 }
+
+/** The request is well-formed but the target is in a state that does not allow it. */
+export class PreconditionError extends AppError {
+  constructor(message: string, details?: unknown) {
+    super(message, 409, 'PRECONDITION_FAILED', details);
+  }
+}

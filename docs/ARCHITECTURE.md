@@ -12,7 +12,7 @@ src/
   config/               env parsing
   db/                   Prisma client
   lib/                  crypto (SecretBox), logger (redaction), errors
-  api/                  Fastify app, middleware/, routes/
+  api/                  Fastify app, auth, errors, validation, pagination, tenant routing, routes/
   modules/              business logic, no HTTP or BullMQ imports
     clients/ infra/ dns/ suppression/ leads/ research/ drafting/ campaigns/
     scheduling/ sending/ inbound/ handoff/ health/ audit/
@@ -37,6 +37,38 @@ local day. `AuditLog` is append-only.
 - "Midnight" is the client's timezone (`Client.timezone`), used as the `MailboxDailyStat.day`
   key. There is no reset job: a new day is simply a new row.
 
+## Operator API
+
+All routes need the `x-api-key` header; `x-operator: <name>` labels audit rows. Errors are
+`{ error: { code, message, details? } }`; lists are `{ data, nextCursor }` with `?limit&cursor`.
+
+| Route | Notes |
+|---|---|
+| `POST /clients`, `GET /clients` | create (optional `exclusionList`), list with `?status` |
+| `GET`, `PATCH /clients/:clientId` | never returns the webhook secret |
+| `POST /clients/:clientId/status` | `ONBOARDING → ACTIVE ⇄ PAUSED → CHURNED`; activation needs a forwarding email or webhook; clients are archived, never deleted |
+| `GET`, `POST /clients/:clientId/suppressions` | list (`?type&reason&q` prefix), add one |
+| `POST /clients/:clientId/suppressions/bulk` | up to 10k values; invalid ones reported, duplicates skipped |
+| `GET /clients/:clientId/suppressions/check?email=` | address or domain match |
+| `DELETE /clients/:clientId/suppressions/:id` | |
+| `GET`, `POST /clients/:clientId/campaigns` | create with optional steps; time zone and approval default from the client |
+| `GET`, `PATCH`, `DELETE /clients/:clientId/campaigns/:campaignId` | delete only an unused DRAFT |
+| `POST /clients/:clientId/campaigns/:campaignId/status` | `DRAFT → ACTIVE ⇄ PAUSED → COMPLETED → ARCHIVED`; activation needs an ACTIVE client and ≥1 step |
+| `GET`, `PUT`, `POST …/campaigns/:campaignId/steps` | add/replace only while DRAFT; max 6 steps; step 1 delay 0, later ≥1 |
+| `PATCH`, `DELETE …/campaigns/:campaignId/steps/:stepNumber` | content edits allowed while ACTIVE/PAUSED; delete renumbers |
+| `GET`, `POST /clients/:clientId/domains` | add returns the DNS records to set; names are globally unique |
+| `GET /clients/:clientId/domains/:domainId` | includes its mailboxes |
+| `POST …/domains/:domainId/dns-check` | runs and stores the checks; does not change status |
+| `POST …/domains/:domainId/status` | `ACTIVE` (DNS gate), `PAUSED`, `RETIRED` |
+| `POST …/domains/:domainId/mailboxes` | Google Workspace app password; logins verified before saving |
+| `GET /clients/:clientId/mailboxes`, `GET`, `PATCH …/mailboxes/:mailboxId` | `?status&domainId`; credentials never returned |
+| `PUT …/mailboxes/:mailboxId/credentials` | rotate app password (verified first) |
+| `POST …/mailboxes/:mailboxId/status` | `ACTIVE` (→ `WARMING` for MANAGED), `PAUSED`, `RETIRED` |
+
+Suppression values are stored normalised: lower-case emails, and registrable domains via
+the Public Suffix List (`eu.acme.co.uk` → `acme.co.uk`), which match every subdomain address.
+Consumer mail providers (gmail.com, outlook.com, …) are refused as domain entries.
+
 ## End-to-end flow
 
 1. **Client creation** — offer, ICP criteria, sender persona, forwarding email/webhook,
@@ -44,10 +76,22 @@ local day. `AuditLog` is append-only.
 2. **Provisioning** — `MANAGED` goes through `InfraProviderAdapter` (v1: `ManualInfraAdapter`,
    where the operator enters domains and credentials). `BYO` uses an onboarding endpoint that
    validates SMTP and IMAP logins before storing. Credentials are sealed before the insert.
-3. **DNS pre-flight** — SPF, DKIM, DMARC, MX and the 301 redirect are checked. Nothing leaves
-   `PENDING` while any check fails; the API returns the missing records.
-4. **Warmup gate** — `MANAGED` mailboxes enter `WARMING` for 14 days (`warmupEndsAt`), then the
-   maintenance job promotes them. `BYO` mailboxes go straight to `ACTIVE` once DNS passes.
+3. **DNS pre-flight** — SPF (must include `_spf.google.com`, exactly one record, no `+all`), DKIM
+   (non-empty key at `<selector>._domainkey`, selector default `google`), DMARC (with a policy)
+   and MX (at Google) gate activation; the 301 redirect is checked and reported but does not
+   gate. A domain cannot become `ACTIVE` while a gate check fails; the API returns the records
+   to add. A lookup error makes the report `inconclusive`: activation is refused, but the
+   `dns-recheck` job never pauses a live domain on an inconclusive result. That job pauses an
+   `ACTIVE` domain whose records broke (`DNS_FAILURE`, operator alerted) and resumes it once
+   fixed; manual pauses are never auto-resumed.
+4. **Warmup gate** — a mailbox can only leave `PENDING` when its domain is `ACTIVE`. `MANAGED`
+   mailboxes then enter `WARMING` for 14 days (`warmupEndsAt`) and the `warmup-promotion` job
+   makes them `ACTIVE`; there is no operator override. `BYO` mailboxes go straight to
+   `ACTIVE`. A paused mailbox resumes where it left off (back to `WARMING` if warmup had not
+   ended); one paused for `AUTH_FAILURE` must log in successfully first. Domains have no
+   warmup of their own (their `WARMING` state is unused). Retiring a domain retires its
+   mailboxes. A mailbox is eligible to send only when it is `ACTIVE` and its domain is
+   `ACTIVE`; pausing a domain does not rewrite its mailboxes' statuses.
 5. **Lead pipeline** — import → per-client dedupe → suppression filter → local syntax + MX →
    bulk verifier (drop `INVALID`, `CATCH_ALL`, `RISKY`) → ICP rules → LLM relevance score.
 6. **Research and drafting** — scrape homepage and `/about`, convert to Markdown, then the LLM
@@ -62,12 +106,14 @@ local day. `AuditLog` is append-only.
 
 ### Scheduling (the `send-tick`, every minute)
 
-For each `ACTIVE` campaign currently inside its send window (`timezone`, `sendDays`,
-`windowStartMin`/`windowEndMin`):
+For each `ACTIVE` campaign of an `ACTIVE` client, currently inside its send window
+(`timezone`, `sendDays`, `windowStartMin`/`windowEndMin`). Pausing or churning a client does
+not touch its campaigns' statuses; the tick and the send worker both check
+`Client.status = ACTIVE`, so it stops sending immediately and resumes on reactivation.
 
 1. Select enrollments with `status = ACTIVE` and `nextSendAt <= now`.
-2. Select the client's mailboxes that are `ACTIVE`, under `dailyQuota` for today, and with
-   `nextAvailableAt <= now`.
+2. Select the client's mailboxes that are `ACTIVE` on an `ACTIVE` domain, under `dailyQuota`
+   for today, and with `nextAvailableAt <= now`.
 3. Step 1 sends are assigned round-robin, least-recently-used mailbox first, and the mailbox
    is pinned on the enrollment. Follow-ups always use the pinned mailbox, because a reply
    header from a different sender breaks the thread.
@@ -83,7 +129,8 @@ or a mailbox is paused.
 **Releasing a reservation** means: decrement today's `sentCount` for that mailbox and set the
 enrollment's `nextSendAt = now` so the next tick picks it up again. For a step 1 send the
 mailbox pin is also cleared, so another mailbox can take it. This happens whenever a send
-ends without delivering (`TRANSIENT` retries exhausted, `AUTH`, reconciler verdict `FAILED`).
+ends without delivering (`TRANSIENT` retries exhausted, `AUTH`, `SENDER_REFUSED`, reconciler
+verdict `FAILED`).
 
 **Stranded-reservation sweep.** The enqueue can fail after the commit, Redis can lose a job,
 or a job can exhaust its attempts on a non-SMTP error and be removed. The `send-reconciler`
@@ -92,8 +139,8 @@ job therefore also finds `ACTIVE` enrollments with `nextSendAt` null, no `SentEm
 
 ### The send worker
 
-1. Re-check at execution time: enrollment still `ACTIVE`, lead not suppressed, mailbox still
-   `ACTIVE`. Dropping queued jobs is not what halts a sequence; this check is.
+1. Re-check at execution time: client and campaign still `ACTIVE`, enrollment still `ACTIVE`,
+   lead not suppressed, mailbox still `ACTIVE`. Dropping queued jobs is not what halts a sequence; this check is.
 2. Claim: insert `SentEmail` with status `SENDING` and a `Message-ID` we generate. The unique
    `(enrollmentId, stepNumber)` constraint makes a second claim fail.
 3. Send over SMTP. Follow-ups set `In-Reply-To` to the previous step's `Message-ID` and
@@ -103,12 +150,18 @@ job therefore also finds `ACTIVE` enrollments with `nextSendAt` null, no `SentEm
 
 Retries, by `SmtpSendError.kind`:
 
+The transport runs each send in explicit phases (connect → login → send) because nodemailer
+tags every network error with command `CONN` regardless of stage; the phase is what tells a
+safe retry from a possible double send. Classification is tested against a real SMTP server
+in `test/unit/smtp-transport.test.ts`.
+
 | Kind | Meaning | Action |
 |---|---|---|
-| `TRANSIENT` | connection error before DATA, or 4xx | retry (3 attempts, exponential from 2 min); the row goes back to `FAILED` then `SENDING` on the next attempt — update, never insert |
-| `REJECTED` | 5xx recipient rejected | no retry; hard bounce, lead `BOUNCED`, enrollment `BOUNCED` |
-| `AUTH` | login failed | no retry; pause the mailbox (`AUTH_FAILURE`), alert, release the enrollment |
-| `UNCERTAIN` | timeout after DATA | no retry; row marked `UNCERTAIN` |
+| `TRANSIENT` | any 4xx, or a network failure while connecting or logging in | retry (3 attempts, exponential from 2 min); the row goes back to `FAILED` then `SENDING` on the next attempt — update, never insert |
+| `RECIPIENT_REJECTED` | 5xx on `RCPT TO` | no retry; hard bounce, lead `BOUNCED`, enrollment `BOUNCED`, counts toward the bounce rate |
+| `SENDER_REFUSED` | any other 5xx (`MAIL FROM` / `DATA`: sending limit, policy or content block) | no retry; not the lead's fault — release the reservation, pause the mailbox (`MANUAL`, reason recorded) and alert; does not count as a bounce |
+| `AUTH` | login failed (530/534/535) | no retry; pause the mailbox (`AUTH_FAILURE`), alert, release the reservation |
+| `UNCERTAIN` | a network failure once the send phase began, or anything unrecognised | no retry; row marked `UNCERTAIN` for the reconciler |
 
 A worker that starts and finds an existing `SENDING` row (a crash mid-send) marks it
 `UNCERTAIN` and stops. The `send-reconciler` maintenance job resolves `UNCERTAIN` rows by
@@ -181,8 +234,11 @@ because a retained job with the same custom id makes later adds silently ignored
 
 ## Known risks to resolve during implementation
 
-- **Microsoft 365 and app passwords.** Exchange Online has been retiring basic authentication
-  for IMAP and SMTP. Verify the current status before promising M365 support; if basic auth
-  is unavailable, M365 needs OAuth (out of scope) and v1 is Google Workspace only.
+- **Microsoft 365 is not supported in v1 (checked December 2026).** Exchange Online turned off
+  basic authentication for IMAP permanently in 2022 (app passwords included; Microsoft support
+  cannot re-enable it), and SMTP AUTH basic authentication is switched off by default for
+  existing tenants at the end of December 2026. M365 mailboxes need OAuth, which is out of
+  scope, so onboarding refuses `MICROSOFT_365` with an explanation and v1 is Google Workspace
+  only. The DNS verifier checks for Google Workspace records.
 - **Message-ID preservation.** Threading and the reconciler assume the provider keeps the
   `Message-ID` we set. Confirm per provider in the sandbox e2e test.

@@ -40,7 +40,20 @@ export interface FolderSync {
   messages: FetchedMessage[];
 }
 
-export class ImapAuthError extends Error {}
+export class ImapAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ImapAuthError';
+  }
+}
+
+/** Connection-level IMAP failure (DNS, TLS, timeout): retryable. */
+export class ImapConnectionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ImapConnectionError';
+  }
+}
 
 export interface MailboxReader {
   /**

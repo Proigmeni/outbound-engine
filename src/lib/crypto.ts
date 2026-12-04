@@ -15,7 +15,9 @@ export class SecretBox {
     private readonly activeVersion: number,
   ) {
     if (!keys.has(activeVersion)) {
-      throw new Error(`No credential key for active version ${activeVersion}`);
+      throw new Error(
+        `No credential key for active version ${activeVersion}: set CREDENTIAL_KEY_V${activeVersion} to 32 random bytes, base64-encoded (see .env.example)`,
+      );
     }
   }
 

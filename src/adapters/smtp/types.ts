@@ -21,13 +21,18 @@ export interface OutboundEmail {
 
 /**
  * The send worker's retry policy is driven by this classification:
- *  - TRANSIENT  → retry with backoff (connection error before DATA, 4xx)
- *  - REJECTED   → no retry; hard bounce, mark the lead invalid (5xx recipient)
- *  - AUTH       → no retry; pause the mailbox (AUTH_FAILURE) and alert
- *  - UNCERTAIN  → no retry; the message may have been accepted (timeout after
- *                 DATA). The reconciler checks the Sent folder for the Message-ID.
+ *  - TRANSIENT          → retry with backoff: a 4xx, or a network failure while
+ *                         connecting or logging in (nothing can have been sent)
+ *  - RECIPIENT_REJECTED → no retry; hard bounce, mark the lead invalid (5xx on RCPT TO)
+ *  - SENDER_REFUSED     → no retry; any other 5xx (sending limit, policy or content
+ *                         block). Not the lead's fault: hold the send, pause the
+ *                         mailbox and alert
+ *  - AUTH               → no retry; pause the mailbox (AUTH_FAILURE) and alert
+ *  - UNCERTAIN          → no retry; a network failure after sending began, so the
+ *                         server may have accepted the message. The reconciler
+ *                         checks the Sent folder for the Message-ID.
  */
-export type SmtpFailureKind = 'TRANSIENT' | 'REJECTED' | 'AUTH' | 'UNCERTAIN';
+export type SmtpFailureKind = 'TRANSIENT' | 'RECIPIENT_REJECTED' | 'SENDER_REFUSED' | 'AUTH' | 'UNCERTAIN';
 
 export class SmtpSendError extends Error {
   constructor(
@@ -35,6 +40,8 @@ export class SmtpSendError extends Error {
     message: string,
     readonly responseCode?: number,
     readonly response?: string,
+    /** The SMTP command that failed, e.g. "RCPT TO", "DATA", "AUTH PLAIN", "CONN". */
+    readonly command?: string,
   ) {
     super(message);
     this.name = 'SmtpSendError';

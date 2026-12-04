@@ -16,6 +16,7 @@ const schema = z.object({
   LLM_API_KEY: z.string().optional(),
   VERIFIER_PROVIDER: z.string().default('mock'),
   VERIFIER_API_KEY: z.string().optional(),
+  NOTIFIER: z.enum(['log', 'mock']).default('log'),
 });
 
 export type Env = z.infer<typeof schema>;

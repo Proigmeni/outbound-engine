@@ -23,8 +23,13 @@ export interface LlmResponse<T> {
   raw?: unknown;
 }
 
-/** Thrown for 429 / 5xx so the queue retries with backoff. */
-export class LlmRetryableError extends Error {}
+/** Thrown for 429 / 5xx / network errors so the queue retries with backoff. */
+export class LlmRetryableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LlmRetryableError';
+  }
+}
 
 /** Provider-agnostic: all LLM use is structured output, so one method is enough. */
 export interface LlmClient {

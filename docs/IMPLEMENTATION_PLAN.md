@@ -52,13 +52,15 @@ Accept: a mailbox cannot leave `PENDING` with failing DNS; a `MANAGED` mailbox c
 
 ## M4 — Lead pipeline
 
-- [ ] CSV lead source; scraper and Apollo adapters as interface-conforming stubs.
-- [ ] Import: normalise, dedupe on `(clientId, email)`, drop suppressed leads. Match DOMAIN
+- [x] CSV lead source; scraper and Apollo adapters as interface-conforming stubs.
+- [x] Import: normalise, dedupe on `(clientId, email)`, drop suppressed leads. Match DOMAIN
       suppressions against `Lead.companyDomain` (registrable) as well as the email domain: an
       excluded customer's employee may use an address on another domain.
-- [ ] Local syntax and MX check, then the bulk verifier (mock plus one real provider).
-- [ ] ICP stage 1 (deterministic rules from `Client.icpCriteria`) and stage 2 (LLM score).
-- [ ] LLM adapter: mock plus one real provider, structured output validated with Zod.
+- [x] Local syntax and MX check, then the bulk verifier (mock plus MillionVerifier).
+- [x] ICP stage 1 (deterministic rules from `Client.icpCriteria`) and stage 2 (LLM score).
+- [x] LLM adapter: mock plus an OpenAI-compatible client (OpenAI, or Gemini through its
+      compatibility endpoint), structured output validated with Zod and one repair retry.
+- [x] Stuck-lead sweep (maintenance) and an operator requeue endpoint.
 
 Accept: re-importing the same file creates no duplicates; `INVALID`, `CATCH_ALL` and `RISKY`
 leads never reach drafting.

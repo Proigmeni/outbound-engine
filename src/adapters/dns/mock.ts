@@ -5,13 +5,15 @@ export class MockDnsResolver implements DnsResolver {
   readonly txt = new Map<string, string[]>();
   readonly mx = new Map<string, Array<{ exchange: string; priority: number }>>();
   readonly redirects = new Map<string, { status: number; location?: string }>();
+  /** Answer for MX lookups of names with no explicit entry (null = no records). */
+  mxFallback: Array<{ exchange: string; priority: number }> | null = null;
 
   async resolveTxt(hostname: string): Promise<string[]> {
     return this.txt.get(hostname.toLowerCase()) ?? [];
   }
 
   async resolveMx(hostname: string): Promise<Array<{ exchange: string; priority: number }>> {
-    return this.mx.get(hostname.toLowerCase()) ?? [];
+    return this.mx.get(hostname.toLowerCase()) ?? this.mxFallback ?? [];
   }
 
   async probeRedirect(url: string): Promise<{ status: number; location?: string }> {

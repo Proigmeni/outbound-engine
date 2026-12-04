@@ -6,7 +6,7 @@ const keywordList = z.array(z.string().trim().min(1).max(100)).max(100).default(
 /**
  * ICP criteria. Stage 1 (deterministic) uses the keyword and industry lists;
  * stage 2 (LLM) scores relevance against `description` and keeps leads at or
- * above `minScore`. Matching is case-insensitive substring.
+ * above `minScore`. Matching is case-insensitive, on whole words.
  */
 export const icpCriteriaSchema = z.object({
   description: z.string().trim().min(1).max(4000),

@@ -20,6 +20,8 @@ function imports(file: string): string[] {
 }
 
 const moduleFiles = tsFiles(join(ROOT, 'src/modules'));
+/** Modules and orchestration: both must keep unscoped access in *.system.ts files. */
+const scopedFiles = [...moduleFiles, ...tsFiles(join(ROOT, 'src/pipeline'))];
 
 describe('architecture rules', () => {
   it('modules import no HTTP, queue or worker code', () => {
@@ -31,14 +33,14 @@ describe('architecture rules', () => {
   });
 
   it('only *.system.ts module files use the unscoped db client', () => {
-    const offenders = moduleFiles
+    const offenders = scopedFiles
       .filter((f) => !f.endsWith('.system.ts'))
       .flatMap((f) => imports(f).filter((i) => /\/db\/client(\.js)?$/.test(i)).map((i) => `${relative(ROOT, f)} → ${i}`));
     expect(offenders).toEqual([]);
   });
 
   it('only *.system.ts module files take the unscoped PrismaClient', () => {
-    const offenders = moduleFiles
+    const offenders = scopedFiles
       .filter((f) => !f.endsWith('.system.ts'))
       .filter((f) => /\bPrismaClient\b/.test(readFileSync(f, 'utf8')))
       .map((f) => relative(ROOT, f));
@@ -46,7 +48,7 @@ describe('architecture rules', () => {
   });
 
   it('only *.system.ts module files use raw SQL, which the tenant scope does not cover', () => {
-    const offenders = moduleFiles
+    const offenders = scopedFiles
       .filter((f) => !f.endsWith('.system.ts'))
       .filter((f) => /\$(queryRaw|executeRaw)(Unsafe)?\b/.test(readFileSync(f, 'utf8')))
       .map((f) => relative(ROOT, f));

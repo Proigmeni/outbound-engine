@@ -45,6 +45,9 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
     return defaultJson(req, body as string, done);
   });
 
+  // CSV lead imports arrive as a raw text body; the route sets its own size limit.
+  app.addContentTypeParser(['text/csv', 'text/plain'], { parseAs: 'string' }, (_req, body, done) => done(null, body));
+
   app.decorateRequest('actor', null as never);
   app.decorateRequest('tenantDb', null);
   app.decorateRequest('tenantId', null);

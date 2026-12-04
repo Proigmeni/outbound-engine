@@ -2,12 +2,29 @@ import { Queue, type JobsOptions } from 'bullmq';
 import { Redis } from 'ioredis';
 import { env } from '../config/env.js';
 import { QUEUE_CONFIG, SCHEDULES, type QueueName } from './config.js';
-import type { JobPayloads } from './jobs.js';
+import type { JobPayloads, JobQueue } from './jobs.js';
 
 /** BullMQ workers use blocking commands and require maxRetriesPerRequest: null. */
 export function createRedis(): Redis {
   return new Redis(env().REDIS_URL, { maxRetriesPerRequest: null });
 }
+
+/**
+ * Producer connection (adding jobs). Fails fast while Redis is unavailable instead
+ * of queueing commands forever, so an API request never hangs on it.
+ */
+function createProducerRedis(): Redis {
+  return new Redis(env().REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false, connectTimeout: 3_000 });
+}
+
+export class QueueUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'QueueUnavailableError';
+  }
+}
+
+const ENQUEUE_TIMEOUT_MS = 5_000;
 
 export function defaultJobOptions(name: QueueName): JobsOptions {
   const cfg = QUEUE_CONFIG[name];
@@ -25,7 +42,7 @@ let connection: Redis | undefined;
 export function getQueue<N extends QueueName>(name: N): Queue<JobPayloads[N]> {
   let queue = queues.get(name);
   if (!queue) {
-    connection ??= createRedis();
+    connection ??= createProducerRedis();
     queue = new Queue(name, { connection, defaultJobOptions: defaultJobOptions(name) });
     queues.set(name, queue);
   }
@@ -45,6 +62,24 @@ export async function closeQueues(): Promise<void> {
   await connection?.quit();
   connection = undefined;
 }
+
+/** BullMQ-backed JobQueue with each queue's default retry/retention options. */
+export const bullJobQueue: JobQueue = {
+  async enqueue(queue, name, data, opts) {
+    const q = getQueue(queue) as unknown as Queue;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new QueueUnavailableError(`Timed out adding a job to ${queue}`)), ENQUEUE_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([q.add(name, data, opts?.jobId ? { jobId: opts.jobId } : {}), timeout]);
+    } catch (err) {
+      throw err instanceof QueueUnavailableError ? err : new QueueUnavailableError(`Could not add a job to ${queue}: ${(err as Error).message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+};
 
 export * from './config.js';
 export * from './jobs.js';

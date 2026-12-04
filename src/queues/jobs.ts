@@ -1,4 +1,4 @@
-import { QUEUES } from './config.js';
+import { QUEUES, type QueueName } from './config.js';
 
 /**
  * Typed job payloads. Every tenant-scoped payload carries clientId, and every
@@ -38,3 +38,12 @@ export const jobIds = {
   inboundProcess: (inboundMessageId: string) => `inbound_${inboundMessageId}`,
   handoff: (inboundMessageId: string) => `handoff_${inboundMessageId}`,
 };
+
+/**
+ * The seam between orchestration code (API routes, processors, src/pipeline) and
+ * BullMQ, so it can be faked in tests. Modules never enqueue: they return what
+ * happened and the caller decides what runs next.
+ */
+export interface JobQueue {
+  enqueue<N extends QueueName>(queue: N, name: string, data: JobPayloads[N], opts?: { jobId?: string }): Promise<void>;
+}

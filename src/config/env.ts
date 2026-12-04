@@ -12,9 +12,12 @@ const schema = z.object({
   WORKER_GROUP: z
     .enum(['scheduler', 'pipeline', 'sender', 'inbound', 'infra', 'all'])
     .default('all'),
-  LLM_PROVIDER: z.string().default('mock'),
+  LLM_PROVIDER: z.enum(['mock', 'openai-compatible']).default('mock'),
+  LLM_BASE_URL: z.url().default('https://api.openai.com/v1'),
   LLM_API_KEY: z.string().optional(),
-  VERIFIER_PROVIDER: z.string().default('mock'),
+  LLM_MODEL: z.string().optional(),
+  LLM_JSON_MODE: z.enum(['json_object', 'none']).default('json_object'),
+  VERIFIER_PROVIDER: z.enum(['mock', 'millionverifier']).default('mock'),
   VERIFIER_API_KEY: z.string().optional(),
   NOTIFIER: z.enum(['log', 'mock']).default('log'),
 });

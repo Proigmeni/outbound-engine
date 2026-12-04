@@ -1,5 +1,8 @@
 import { IcemailAdapter, ManualInfraAdapter, type InfraProviderAdapter } from './adapters/infra-provider/index.js';
 import { ImapFlowReader, type MailboxReader } from './adapters/imap/index.js';
+import { MockLlmClient, OpenAiCompatibleClient, type LlmClient } from './adapters/llm/index.js';
+import { MillionVerifier, MockVerifier, type EmailVerifier } from './adapters/verification/index.js';
+import { bullJobQueue, type JobQueue } from './queues/index.js';
 import { NodeDnsResolver, type DnsResolver } from './adapters/dns/index.js';
 import { createNotifier, type OperatorNotifier } from './adapters/notifier/index.js';
 import { NodemailerTransport, type MailTransport } from './adapters/smtp/index.js';
@@ -18,6 +21,9 @@ export interface Deps {
   notifier: OperatorNotifier;
   /** Keyed by Domain.infraProvider. */
   infraProviders: ReadonlyMap<string, InfraProviderAdapter>;
+  verifier: EmailVerifier;
+  llm: LlmClient;
+  jobs: JobQueue;
   now: () => Date;
 }
 
@@ -32,6 +38,34 @@ export function depsFromEnv(): Deps {
       ['manual', new ManualInfraAdapter()],
       ['icemail', new IcemailAdapter()],
     ]),
+    verifier: verifierFromEnv(),
+    llm: llmFromEnv(),
+    jobs: bullJobQueue,
     now: () => new Date(),
   };
+}
+
+/** Mocks answer VALID / "qualified" for everything: never acceptable in production. */
+function refuseMockInProduction(what: string, variable: string): void {
+  if (env().NODE_ENV === 'production') throw new Error(`${variable}=mock is not allowed in production; configure a real ${what}`);
+}
+
+function verifierFromEnv(): EmailVerifier {
+  const e = env();
+  if (e.VERIFIER_PROVIDER === 'mock') {
+    refuseMockInProduction('email verifier', 'VERIFIER_PROVIDER');
+    return new MockVerifier();
+  }
+  if (!e.VERIFIER_API_KEY) throw new Error('VERIFIER_API_KEY is required when VERIFIER_PROVIDER=millionverifier');
+  return new MillionVerifier({ apiKey: e.VERIFIER_API_KEY });
+}
+
+function llmFromEnv(): LlmClient {
+  const e = env();
+  if (e.LLM_PROVIDER === 'mock') {
+    refuseMockInProduction('LLM', 'LLM_PROVIDER');
+    return new MockLlmClient().on('icp-score', () => ({ score: 1, reason: 'mock LLM: every lead qualifies' }));
+  }
+  if (!e.LLM_API_KEY || !e.LLM_MODEL) throw new Error('LLM_API_KEY and LLM_MODEL are required when LLM_PROVIDER=openai-compatible');
+  return new OpenAiCompatibleClient({ baseUrl: e.LLM_BASE_URL, apiKey: e.LLM_API_KEY, model: e.LLM_MODEL, jsonMode: e.LLM_JSON_MODE });
 }

@@ -163,14 +163,31 @@ export async function isSuppressed(t: Tenant, email: string): Promise<Suppressio
  * that are suppressed for this client. Invalid addresses are ignored.
  */
 export async function findSuppressed(t: Tenant, emails: string[]): Promise<Set<string>> {
-  const byDomain = new Map<string, string[]>();
+  return findSuppressedLeads(t, emails.map((email) => ({ email })));
+}
+
+/**
+ * Like `findSuppressed`, but DOMAIN entries also match each lead's company
+ * domain: an excluded customer's employee may write from another domain.
+ */
+export async function findSuppressedLeads(
+  t: Tenant,
+  leads: Array<{ email: string; companyDomain?: string | null }>,
+): Promise<Set<string>> {
+  const byDomain = new Map<string, Set<string>>();
   const normalized: string[] = [];
-  for (const e of emails) {
-    const n = normalizeEmail(e);
+  const index = (domain: string | null, email: string) => {
+    if (!domain) return;
+    const set = byDomain.get(domain) ?? new Set<string>();
+    set.add(email);
+    byDomain.set(domain, set);
+  };
+  for (const lead of leads) {
+    const n = normalizeEmail(lead.email);
     if (!n) continue;
     normalized.push(n);
-    const d = registrableDomain(emailDomainOf(n));
-    if (d) byDomain.set(d, [...(byDomain.get(d) ?? []), n]);
+    index(registrableDomain(emailDomainOf(n)), n);
+    if (lead.companyDomain) index(registrableDomain(lead.companyDomain), n);
   }
   if (normalized.length === 0) return new Set();
 

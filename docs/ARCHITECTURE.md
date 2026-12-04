@@ -18,7 +18,8 @@ src/
     scheduling/ sending/ inbound/ handoff/ health/ audit/
   adapters/             one folder per external dependency: types.ts + implementations + mock
     infra-provider/ lead-source/ verification/ llm/ smtp/ imap/ dns/ notifier/
-  queues/               config.ts (topology), jobs.ts (payloads, job ids), index.ts
+  pipeline/             orchestration: what to queue after each stage (uses modules + JobQueue)
+  queues/               config.ts (topology), jobs.ts (payloads, job ids, JobQueue), index.ts
   workers/              run.ts (entrypoint), processors.ts (queue → processor registry)
 test/
   unit/ integration/ e2e/
@@ -64,6 +65,10 @@ All routes need the `x-api-key` header; `x-operator: <name>` labels audit rows. 
 | `GET /clients/:clientId/mailboxes`, `GET`, `PATCH …/mailboxes/:mailboxId` | `?status&domainId`; credentials never returned |
 | `PUT …/mailboxes/:mailboxId/credentials` | rotate app password (verified first) |
 | `POST …/mailboxes/:mailboxId/status` | `ACTIVE` (→ `WARMING` for MANAGED), `PAUSED`, `RETIRED` |
+| `POST /clients/:clientId/leads/import` | CSV body (`Content-Type: text/csv`, ≤20k rows / 25 MB) or JSON `{ leads }`; returns counts and the first 100 row errors |
+| `GET /clients/:clientId/leads`, `GET …/leads/:leadId` | list `?status&importBatchId&q` (no payloads); one lead in full |
+| `GET /clients/:clientId/leads/stats` | count per status |
+| `POST /clients/:clientId/leads/requeue` | re-queue NEW and VERIFIED leads |
 
 Suppression values are stored normalised: lower-case emails, and registrable domains via
 the Public Suffix List (`eu.acme.co.uk` → `acme.co.uk`), which match every subdomain address.
@@ -92,8 +97,7 @@ Consumer mail providers (gmail.com, outlook.com, …) are refused as domain entr
    warmup of their own (their `WARMING` state is unused). Retiring a domain retires its
    mailboxes. A mailbox is eligible to send only when it is `ACTIVE` and its domain is
    `ACTIVE`; pausing a domain does not rewrite its mailboxes' statuses.
-5. **Lead pipeline** — import → per-client dedupe → suppression filter → local syntax + MX →
-   bulk verifier (drop `INVALID`, `CATCH_ALL`, `RISKY`) → ICP rules → LLM relevance score.
+5. **Lead pipeline** — see § Lead pipeline below.
 6. **Research and drafting** — scrape homepage and `/about`, convert to Markdown, then the LLM
    drafts step 1 (under 125 words, plain text) and every follow-up step in one go.
 7. **Approval** — drafts are `PENDING_APPROVAL` or `APPROVED` depending on
@@ -101,6 +105,47 @@ Consumer mail providers (gmail.com, outlook.com, …) are refused as domain entr
    approved. A follow-up is only sent if its own draft is approved.
 8. **Sending** — see below.
 9. **Inbound** — see below.
+
+## Lead pipeline
+
+```
+POST /leads/import ──► lead-verify (≤50 leads/job) ──► lead-icp-score (1 lead/job)
+   NEW                    VERIFIED | INVALID | SUPPRESSED     QUALIFIED | DISQUALIFIED
+```
+
+1. **Import** (in the API request): CSV (`text/csv`, common header names recognised) or JSON.
+   Rows are normalised (lower-case email; company domain from the domain/website column, else
+   the email domain unless it is a consumer provider), de-duplicated within the file and
+   against the client's leads (`(clientId, email)` unique; existing leads are never updated),
+   and checked against the suppression list — email, email domain and company domain.
+   Invalid and suppressed rows are counted, not stored. Survivors are stored `NEW` and queued.
+   Imports for a `CHURNED` client are refused. If Redis is unavailable the leads are still
+   stored and the response says `queued: false`; the sweep queues them later (the API's queue
+   connection fails fast rather than waiting for Redis).
+2. **Verify** (`lead-verify`): suppression re-checked; local MX lookup per domain (no MX →
+   `INVALID` without spending a verifier credit; a lookup error defers to the verifier); then
+   the verifier. Only `VALID` becomes `VERIFIED`; `INVALID`, `CATCH_ALL`, `RISKY` and `UNKNOWN`
+   become `INVALID` with the verdict kept. Addresses the verifier did not answer stay `NEW` and
+   the job is retried for those alone, so no credit is spent twice. A database CHECK constraint
+   (`Lead_progress_requires_valid_email`) makes it impossible for a lead without a `VALID`
+   verdict to reach `VERIFIED`, `QUALIFIED`, `RESEARCHED` or `ENROLLED`.
+3. **Score** (`lead-icp-score`): deterministic rules (title include/exclude keywords,
+   industry include/exclude, matched as whole words so "intern" does not exclude
+   "International"; missing data passes through), then an LLM relevance score 0–1;
+   `QUALIFIED` at or above `icpCriteria.minScore` (default 0.6). Lead fields go to the LLM as
+   JSON marked as untrusted data.
+
+Every stage writes conditionally on the lead's current status, so a repeated job is harmless.
+Orchestration (what to queue next) lives in `src/pipeline/`, not in modules. The
+`lead-pipeline-sweep` maintenance job re-queues leads stuck in `NEW` or `VERIFIED` for over 30
+minutes, for up to 48 hours; after that, `POST /clients/:clientId/leads/requeue` does it.
+
+Providers: MillionVerifier's real-time API (one call per address, 5 concurrent; response
+shapes confirmed against their demo keys). The mock verifier and LLM approve everything, so
+`depsFromEnv()` refuses them when `NODE_ENV=production`. The LLM is any
+OpenAI-compatible chat completions endpoint (`LLM_BASE_URL`, `LLM_MODEL`; set
+`LLM_JSON_MODE=none` where JSON mode is not documented, e.g. Gemini); replies are validated
+against a Zod schema with one repair round-trip.
 
 ## Sending
 

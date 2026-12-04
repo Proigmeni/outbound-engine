@@ -70,8 +70,10 @@ migrated automatically, then truncated before every test. Build fixtures with th
    slice they need (`Pick<Deps, 'resolver' | 'now'>`) and get time from `deps.now()`, never
    `new Date()`. Tests use `mockDeps()` from `test/helpers/deps.ts`, which has a controllable
    clock. Never make a network call inside a database transaction.
-5. **Layering.** `src/modules/*` holds business logic and imports no HTTP or BullMQ code.
-   API routes and `src/workers/processors.ts` are thin wrappers around modules.
+5. **Layering.** `src/modules/*` holds business logic and imports no HTTP or queue code: a
+   module returns what happened, and the caller decides what runs next. That orchestration
+   lives in `src/pipeline/`, which enqueues through the `JobQueue` interface (`deps.jobs`;
+   `MockJobQueue` in tests). API routes and `src/workers/processors.ts` stay thin.
 6. **Per-mailbox pacing lives in Postgres** (`Mailbox.nextAvailableAt`), not in BullMQ. Do not
    schedule sends as long-delayed jobs.
 7. **Audit.** State changes write an `AuditLog` row with `recordAudit(tx, …)` inside the same

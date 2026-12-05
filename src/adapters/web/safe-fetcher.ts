@@ -2,7 +2,7 @@ import { lookup as dnsLookup, type LookupAddress, type LookupOptions } from 'nod
 import { isIP } from 'node:net';
 import { Agent, request } from 'undici';
 import { isBlockedAddress } from './ip-policy.js';
-import { WebFetchError, type FetchOptions, type FetchedPage, type WebFetcher } from './types.js';
+import { WebFetchError, type FetchOptions, type FetchedPage, type WebFetcher, type WebhookPoster } from './types.js';
 
 type LookupCallback = (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void;
 type LookupFn = (hostname: string, options: LookupOptions, callback: LookupCallback) => void;
@@ -29,7 +29,7 @@ const ALLOWED_PORTS = new Set(['', '80', '443']);
  *     redirect hop;
  *   - redirects are followed by hand (max 3), bodies are capped, everything times out.
  */
-export class SafeWebFetcher implements WebFetcher {
+export class SafeWebFetcher implements WebFetcher, WebhookPoster {
   readonly userAgent: string;
   private readonly agent: Agent;
   private readonly isBlocked: (address: string) => boolean;
@@ -91,6 +91,27 @@ export class SafeWebFetcher implements WebFetcher {
       return { url, finalUrl: current.toString(), status: res.statusCode, contentType, body: text, truncated };
     }
     throw new WebFetchError(`Too many redirects from ${url}`, 'too_many_redirects');
+  }
+
+  /**
+   * Webhook delivery: same SSRF rules, redirects are not followed (a 3xx is
+   * reported as the status), the response body is discarded.
+   */
+  async postJson(url: string, body: string, headers: Record<string, string>): Promise<{ status: number }> {
+    const target = this.check(url);
+    try {
+      const res = await request(target, {
+        method: 'POST',
+        dispatcher: this.agent,
+        headers: { 'user-agent': this.userAgent, 'content-type': 'application/json', ...headers },
+        body,
+        signal: AbortSignal.timeout(this.opts.timeoutMs ?? 10_000),
+      });
+      await res.body.dump();
+      return { status: res.statusCode };
+    } catch (err) {
+      throw toFetchError(err, target);
+    }
   }
 
   private check(raw: string): URL {

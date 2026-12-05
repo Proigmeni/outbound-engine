@@ -45,6 +45,9 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
     return defaultJson(req, body as string, done);
   });
 
+  // Some columns are BigInt (IMAP UIDs); JSON has no BigInt, so send them as strings.
+  app.setReplySerializer((payload) => JSON.stringify(payload, (_key, value) => (typeof value === 'bigint' ? value.toString() : value)));
+
   // CSV lead imports arrive as a raw text body; the route sets its own size limit.
   app.addContentTypeParser(['text/csv', 'text/plain'], { parseAs: 'string' }, (_req, body, done) => done(null, body));
 

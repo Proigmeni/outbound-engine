@@ -15,19 +15,14 @@ export interface FolderCursor {
   lastUid: bigint;
 }
 
+/** One message as stored on the server. Parsing happens in src/modules/inbound. */
 export interface FetchedMessage {
   folder: string;
   uidValidity: bigint;
   uid: bigint;
-  messageId?: string;
-  inReplyTo?: string;
-  references: string[];
-  from: string;
-  subject?: string;
-  text?: string;
-  headers: Record<string, string>;
+  /** The server's INTERNALDATE (arrival time). */
   receivedAt: Date;
-  /** Raw RFC 822 source, needed to parse DSN (bounce) reports. */
+  /** Raw RFC 822 source. */
   source: Buffer;
 }
 
@@ -57,13 +52,19 @@ export class ImapConnectionError extends Error {
 
 export interface MailboxReader {
   /**
-   * Fetches messages newer than each folder's cursor. `folders` should include
-   * the spam folder: replies to cold email often land there.
+   * Fetches messages newer than each folder's cursor. `folders` holds mailbox paths
+   * or special-use flags ("\\Junk"); results and cursors are keyed by the real path.
+   * Include the spam folder: replies to cold email often land there.
+   * A folder without a cursor starts at its current end (nothing returned).
+   * A UIDVALIDITY change re-reads the most recent `maxMessages` (duplicates are
+   * the caller's to drop). At most `maxMessages` per folder per call; the cursor
+   * advances only past what was returned.
    */
   fetchNew(
     account: ImapAccount,
     folders: string[],
     cursors: Record<string, FolderCursor | undefined>,
+    opts?: { maxMessages?: number },
   ): Promise<FolderSync[]>;
   /** Used by the send reconciler: was this Message-ID actually sent? */
   findInSent(account: ImapAccount, messageId: string): Promise<boolean>;

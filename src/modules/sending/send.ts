@@ -180,14 +180,13 @@ async function recordSuccess(t: Tenant, now: Date, e: Loaded, stepNumber: number
     const next = e.campaign.steps.find((s) => s.stepNumber === stepNumber + 1);
     await db.campaignEnrollment.update({
       where: { id: e.id },
-      data: {
-        lastSentAt: now,
-        nextStep: stepNumber + 1,
-        ...(stepNumber === 1 ? { rootMessageId: messageId } : {}),
-        ...(next
-          ? { nextSendAt: addSendDays(now, next.delayDays, e.campaign) }
-          : { status: 'COMPLETED', nextSendAt: null, statusReason: 'sequence finished' }),
-      },
+      data: { lastSentAt: now, nextStep: stepNumber + 1, ...(stepNumber === 1 ? { rootMessageId: messageId } : {}) },
+    });
+    // Only an enrollment still ACTIVE moves on: a reply processed while this send was
+    // in flight has set it REPLIED, and that must stand.
+    await db.campaignEnrollment.updateMany({
+      where: { id: e.id, status: 'ACTIVE' },
+      data: next ? { nextSendAt: addSendDays(now, next.delayDays, e.campaign) } : { status: 'COMPLETED', nextSendAt: null, statusReason: 'sequence finished' },
     });
     await db.mailbox.update({ where: { id: e.mailboxId! }, data: { lastSentAt: now } });
   });

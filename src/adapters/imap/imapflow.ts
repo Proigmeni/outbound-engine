@@ -1,19 +1,25 @@
 import { ImapFlow } from 'imapflow';
-import { NotImplementedError } from '../../lib/errors.js';
 import {
   ImapAuthError,
   ImapConnectionError,
+  type FetchedMessage,
   type FolderCursor,
   type FolderSync,
   type ImapAccount,
   type MailboxReader,
 } from './types.js';
 
-function client(account: ImapAccount): ImapFlow {
+export interface ImapFlowReaderOptions {
+  /** Test hook: plain connection (no TLS), e.g. for a local IMAP test server. */
+  insecure?: boolean;
+}
+
+function client(account: ImapAccount, opts: ImapFlowReaderOptions): ImapFlow {
   return new ImapFlow({
     host: account.host,
     port: account.port,
-    secure: true,
+    secure: !opts.insecure,
+    ...(opts.insecure ? { doSTARTTLS: false } : {}),
     auth: { user: account.username, pass: account.password },
     logger: false,
     connectionTimeout: 15_000,
@@ -22,12 +28,15 @@ function client(account: ImapAccount): ImapFlow {
 }
 
 /**
- * IMAP over imapflow. `verify` is used by mailbox onboarding (M3), `findInSent`
- * by the send reconciler (M6). Polling is built with the inbound pipeline (M7).
+ * IMAP over imapflow: `verify` for mailbox onboarding, `findInSent` for the send
+ * reconciler, `fetchNew` for inbound polling. Tested against hoodiecrow, a strict
+ * in-memory IMAP server (test/unit/imap-reader.test.ts).
  */
 export class ImapFlowReader implements MailboxReader {
+  constructor(private readonly opts: ImapFlowReaderOptions = {}) {}
+
   async verify(account: ImapAccount): Promise<void> {
-    const c = client(account);
+    const c = client(account, this.opts);
     try {
       await c.connect();
     } catch (err) {
@@ -37,11 +46,83 @@ export class ImapFlowReader implements MailboxReader {
   }
 
   async fetchNew(
-    _account: ImapAccount,
-    _folders: string[],
-    _cursors: Record<string, FolderCursor | undefined>,
+    account: ImapAccount,
+    folders: string[],
+    cursors: Record<string, FolderCursor | undefined>,
+    opts: { maxMessages?: number } = {},
   ): Promise<FolderSync[]> {
-    throw new NotImplementedError('IMAP polling (M7)');
+    const max = opts.maxMessages ?? 200;
+    const c = client(account, this.opts);
+    try {
+      await c.connect();
+    } catch (err) {
+      throw classifyImapError(err);
+    }
+    try {
+      const listed = await c.list();
+      const paths = [
+        ...new Set(
+          folders
+            .map((f) => (f.startsWith('\\') ? listed.find((l) => l.specialUse === f)?.path : listed.find((l) => l.path === f)?.path))
+            .filter((p): p is string => Boolean(p)),
+        ),
+      ];
+
+      const out: FolderSync[] = [];
+      for (const path of paths) {
+        const lock = await c.getMailboxLock(path, { readOnly: true });
+        try {
+          const mailbox = c.mailbox;
+          if (!mailbox) throw new Error(`Could not open ${path}`);
+          const uidValidity = BigInt(mailbox.uidValidity);
+          const lastExisting = BigInt(Math.max(0, (mailbox.uidNext ?? 1) - 1));
+          const cursor = cursors[path];
+
+          if (!cursor) {
+            out.push({ folder: path, cursor: { uidValidity, lastUid: lastExisting }, reset: false, messages: [] });
+            continue;
+          }
+
+          let uids: number[];
+          const reset = cursor.uidValidity !== uidValidity;
+          if (reset) {
+            // Re-read the most recent messages (by UID, not by date: SEARCH SINCE support varies).
+            const found = await c.search({ all: true }, { uid: true });
+            if (!Array.isArray(found)) throw new Error(`IMAP search failed in ${path}`);
+            uids = found.sort((a, b) => a - b).slice(-max);
+          } else if (lastExisting <= cursor.lastUid) {
+            uids = [];
+          } else {
+            const found = await c.search({ uid: `${cursor.lastUid + 1n}:*` }, { uid: true });
+            if (!Array.isArray(found)) throw new Error(`IMAP search failed in ${path}`);
+            // "n:*" also matches the highest UID when nothing is newer: filter again.
+            uids = found.filter((u) => BigInt(u) > cursor.lastUid);
+          }
+          uids = uids.sort((a, b) => a - b).slice(0, max);
+
+          const messages: FetchedMessage[] = [];
+          if (uids.length > 0) {
+            for await (const m of c.fetch(uids.join(','), { uid: true, source: true, internalDate: true }, { uid: true })) {
+              if (!m.source) continue;
+              messages.push({
+                folder: path,
+                uidValidity,
+                uid: BigInt(m.uid),
+                receivedAt: m.internalDate ? new Date(m.internalDate) : new Date(),
+                source: m.source,
+              });
+            }
+          }
+          const highest = uids.length > 0 ? BigInt(uids[uids.length - 1]!) : reset ? lastExisting : cursor.lastUid;
+          out.push({ folder: path, cursor: { uidValidity, lastUid: highest }, reset, messages });
+        } finally {
+          lock.release();
+        }
+      }
+      return out;
+    } finally {
+      await c.logout().catch(() => undefined);
+    }
   }
 
   /**
@@ -50,7 +131,7 @@ export class ImapFlowReader implements MailboxReader {
    * exercised against a real server: covered by the sandbox e2e in M8.
    */
   async findInSent(account: ImapAccount, messageId: string): Promise<boolean> {
-    const c = client(account);
+    const c = client(account, this.opts);
     try {
       await c.connect();
     } catch (err) {

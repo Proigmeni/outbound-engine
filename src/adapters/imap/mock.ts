@@ -10,7 +10,10 @@ export class MockMailboxReader implements MailboxReader {
     if (this.authFailures.has(account.username)) throw new ImapAuthError('[AUTHENTICATIONFAILED] Invalid credentials');
   }
 
-  async fetchNew(account: ImapAccount, _folders: string[], _cursors: Record<string, FolderCursor | undefined>): Promise<FolderSync[]> {
+  readonly fetchCalls: Array<{ username: string; folders: string[]; cursors: Record<string, FolderCursor | undefined> }> = [];
+
+  async fetchNew(account: ImapAccount, folders: string[], cursors: Record<string, FolderCursor | undefined>): Promise<FolderSync[]> {
+    this.fetchCalls.push({ username: account.username, folders, cursors: { ...cursors } });
     await this.verify(account);
     const out = this.pending.get(account.username) ?? [];
     this.pending.delete(account.username);

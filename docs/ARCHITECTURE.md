@@ -79,6 +79,12 @@ All routes need the `x-api-key` header; `x-operator: <name>` labels audit rows. 
 | `GET /clients/:clientId/sent-emails` | `?status&campaignId&enrollmentId&mailboxId` |
 | `POST …/campaigns/:campaignId/enrollments/:enrollmentId/cancel` | `{ reason }`; releases a pending reservation |
 | `POST /clients/:clientId/sent-emails/:sentEmailId/resolve` | `{ sent, reason? }` for an UNCERTAIN send, after checking the mailbox |
+| `GET /clients/:clientId/inbound`, `GET …/inbound/:inboundId` | replies and bounces (`?type&classification&handoffStatus&mailboxId`) |
+| `POST …/inbound/:inboundId/classify` | `{ classification, reason? }` operator correction |
+| `POST …/inbound/:inboundId/handoff` | retry a pending or failed handoff now |
+| `POST /clients/:clientId/webhook-secret` | generate or replace the webhook signing secret (shown once) |
+
+BigInt columns (IMAP UIDs) are sent as strings.
 
 Suppression values are stored normalised: lower-case emails, and registrable domains via
 the Public Suffix List (`eu.acme.co.uk` → `acme.co.uk`), which match every subdomain address.
@@ -310,33 +316,82 @@ for a retry; every other outcome ends the job (`UnrecoverableError` or a normal 
 job id `imap_<mailboxId>`, so polls for one mailbox never overlap. Paused mailboxes are still
 polled: replies keep arriving.
 
-`imap-poll` reads INBOX and the spam folder from the per-folder cursor in
-`Mailbox.imapCursors` (JSON; `uidValidity` and `lastUid` stored as decimal strings), inserts `InboundMessage` rows (unique on mailbox, folder, UIDVALIDITY,
-UID), then advances the cursor. A UIDVALIDITY change resets that folder's cursor; the unique
-key absorbs the re-read. Each new row gets an `inbound-process` job.
+`imap-poll` reads INBOX and the spam folder (found by its `\Junk` special-use flag; replies to
+cold email often land there) from the per-folder cursors in `Mailbox.imapCursors` (JSON;
+`uidValidity` and `lastUid` as decimal strings). A folder without a cursor starts at its
+current end. A UIDVALIDITY change re-reads that folder's most recent 200 messages (by UID, not
+by date: `SEARCH SINCE` support varies). At most 200 messages per folder per poll. Messages are
+parsed (`mailparser`) and stored as `InboundMessage` rows (unique on mailbox, folder,
+UIDVALIDITY, UID, so re-reads are harmless), and the cursor advances in the same transaction.
+Our own messages are skipped. In that same transaction each new row is matched to its thread
+and, for a reply, the sequence is halted: no model call is needed for that, so a reply stops
+further steps as soon as it is read, even if queueing its processing then fails. (A follow-up
+already due can still go out in the up-to-2-minute gap before the next poll.) Three
+consecutive IMAP login failures pause the mailbox (`AUTH_FAILURE`), and such a mailbox is no
+longer polled until its credentials are rotated and it is resumed. Each new row gets an
+`inbound-process` job.
 
 `inbound-process`:
 
-- **Match** to a `SentEmail` by `In-Reply-To`/`References` against `SentEmail.messageId`, falling
-  back to sender address within the same client and mailbox. No match → `UNMATCHED`.
-- **Bounce** (DSN): hard bounce → lead `BOUNCED`, enrollment `BOUNCED`, email added to
-  suppression, `bounceCount` incremented.
-- **Reply**: immediately set the enrollment to `REPLIED` and clear `nextSendAt`, before the
-  LLM call. Then classify:
-  - `INTERESTED` → enqueue `handoff` (full thread plus prospect context to the client's
-    email and/or webhook).
-  - `OUT_OF_OFFICE` → enrollment back to `ACTIVE` with `nextSendAt = now + 7 days`.
-  - `NOT_INTERESTED` / `UNSUBSCRIBE` → add an `EMAIL` suppression entry for the prospect,
-    enrollment `UNSUBSCRIBED`. Domain-level entries are never created automatically (one
-    person declining should not block a whole company, and free-mail domains would be
-    catastrophic); the operator adds a `DOMAIN` entry through the suppression API.
-  - `OTHER` → stays `REPLIED`, surfaced to the operator.
+- **Match** to a `SentEmail` by the bounce's original `Message-ID` or the reply's
+  `In-Reply-To`/`References`, falling back to the sender's (or bounced recipient's) address
+  within the client. No match → `UNMATCHED`, nothing else changes.
+- **Bounce.** Delivery Status Notifications (RFC 3464) are parsed for recipient, status,
+  diagnostic and the original `Message-ID`; non-standard bounces from MAILER-DAEMON/postmaster
+  are recognised heuristically. A hard bounce (5.x.x, `Action: failed`) marks the lead and the
+  enrollment `BOUNCED`, the `SentEmail` `BOUNCED`, suppresses the address (`HARD_BOUNCE`) and
+  adds to the mailbox's `bounceCount` for the day it was sent. A soft bounce (4.x.x /
+  `delayed`) is only recorded.
+- **Reply.** First, in its own transaction, the enrollment is halted (`REPLIED`, nothing
+  scheduled, a pending reservation's quota unit returned): from then on no step can go out,
+  whatever happens with classification. Then it is classified. Explicit opt-out wording
+  ("unsubscribe", "remove me", …) in a short message (≤ 200 characters) is `UNSUBSCRIBE` by
+  rule, without a model; in a longer message it is `OTHER` for a human. Otherwise the LLM
+  sees our last email and the prospect's new words (quoted history stripped), and answers
+  below 0.6 confidence become `OTHER`:
+  - `INTERESTED` → `handoffStatus = PENDING` and a `handoff` job.
+  - `OUT_OF_OFFICE` → enrollment back to `ACTIVE` with `nextSendAt = now + 7 days` (or
+    `COMPLETED` if no steps remain), but only if no other, non-auto reply exists on the
+    enrollment: an auto-reply never undoes a human reply, whichever is processed first.
+  - `NOT_INTERESTED` / `UNSUBSCRIBE` → the address is suppressed, the lead becomes
+    `DO_NOT_CONTACT`, the enrollment `UNSUBSCRIBED`.
+  - `OTHER` → stays `REPLIED`; the operator is alerted. Unmatched human replies alert too.
+
+  An operator can reclassify (`POST …/inbound/:id/classify`); it re-halts first, and
+  `INTERESTED` triggers the handoff at once. A send that completes after a reply was processed
+  does not overwrite `REPLIED`.
+
+**Handoff** (`handoff` queue, 8 attempts) sends the reply, the lead's details and the whole
+thread to every configured destination:
+
+- **Webhook:** `POST` JSON to `forwardingWebhookUrl` through the SSRF-safe client (HTTPS, no
+  redirects). Headers: `x-outbound-event-id: <inbound message id>` and
+  `x-outbound-signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`. The
+  secret is generated by `POST /clients/:clientId/webhook-secret`, shown once and stored
+  sealed; a client with a webhook cannot be activated without one, and nothing is posted
+  unsigned.
+- **Email:** to `forwardingEmail`, sent from the mailbox that received the reply (or another
+  `ACTIVE` mailbox of the client if that one cannot log in), with `Reply-To` set to the
+  prospect.
+
+Each destination is recorded as it succeeds (`handoffDelivered`), so a retry only re-tries the
+failed one. Receivers should de-duplicate on the event id. After the last attempt the handoff
+is `FAILED` and the operator is alerted; `POST …/inbound/:id/handoff` retries it by hand.
+
+**Recovery** (`inbound-sweep`, every 5 minutes): messages unprocessed after 10 minutes (a lost
+job, or the LLM failing) are queued again, and after 24 hours settled as `OTHER` with an
+alert; handoffs still `PENDING` 5 hours after processing (their job was never queued) are
+queued again. The sweep queues without the deterministic job ids, which a retained failed job
+would block.
 
 ## Circuit breaker
 
-The `bounce-breaker` maintenance job computes each active mailbox's bounce rate over a rolling
-7 days from `MailboxDailyStat`. Above 4% with at least 50 sends in the window, the mailbox is
-set to `PAUSED` (`BOUNCE_RATE`), an `AuditLog` row is written and the operator is notified.
+The `bounce-breaker` maintenance job (every 15 minutes) computes each `ACTIVE` mailbox's hard
+bounce rate over the last 7 days from `MailboxDailyStat` (bounces detected at `RCPT TO` and
+later DSNs both count), counting only days after its latest activation so that a resumed
+mailbox is not re-tripped by the stats that paused it. Above 4% (strictly) with at least 50
+sends in the window, the mailbox is set to `PAUSED` (`BOUNCE_RATE`), an `AuditLog` row is
+written and the operator is notified.
 
 When a mailbox is paused:
 

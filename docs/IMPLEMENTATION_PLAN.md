@@ -108,13 +108,19 @@ Accept, each as a test:
 
 ## M7 — Inbound, classification, handoff
 
-- [ ] `imap-fanout` and `imap-poll` with per-folder cursors, including the spam folder.
-- [ ] Bounce (DSN) parser and thread matcher.
-- [ ] Reply handling: halt first, then classify; out-of-office reschedule; suppression.
-- [ ] Handoff to the client's email and/or signed webhook, with retries. The webhook signing
+- [x] `imap-fanout` and `imap-poll` with per-folder cursors, including the spam folder.
+- [x] Bounce (DSN) parser and thread matcher.
+- [x] Reply handling: halt first, then classify; out-of-office reschedule; suppression.
+- [x] Handoff to the client's email and/or signed webhook, with retries. The webhook signing
       secret is generated server-side here and sealed into `Client.webhookSecretEnc`
       (not accepted from operators in M2).
-- [ ] `bounce-breaker` job and the `HELD` / resume behaviour for pinned enrollments.
+- [x] `bounce-breaker` job and the `HELD` / resume behaviour for pinned enrollments.
+- [x] Operator endpoints: inbound list and detail, reclassify, retry handoff, webhook secret.
+
+The IMAP reader (polling, Sent-folder lookup, login check) is tested against hoodiecrow, a
+strict in-memory IMAP server. Verified end to end with real processes: the worker on Redis
+polled a TLS IMAP server, classified the reply through the OpenAI-compatible client, and
+handed it off over STARTTLS SMTP.
 
 Accept: a reply stops all further steps even if a send job is already queued; the breaker
 does not trip below the minimum sample; a paused mailbox is still polled.

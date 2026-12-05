@@ -100,6 +100,7 @@ describe('client lifecycle', () => {
     expect(blocked.json().error.code).toBe('PRECONDITION_FAILED');
 
     await api.call('PATCH', `/clients/${client.id}`, { forwardingWebhookUrl: 'https://crm.acme.com/hook' });
+    await api.call('POST', `/clients/${client.id}/webhook-secret`);
     const ok = await api.call('POST', `/clients/${client.id}/status`, { status: 'ACTIVE', reason: 'kickoff done' });
     expect(ok.statusCode).toBe(200);
     expect(ok.json().status).toBe('ACTIVE');

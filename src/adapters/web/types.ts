@@ -29,3 +29,8 @@ export interface WebFetcher {
   readonly userAgent: string;
   fetch(url: string, opts?: FetchOptions): Promise<FetchedPage>;
 }
+
+/** POSTs JSON to a client's webhook. Same address rules as WebFetcher; no redirects. */
+export interface WebhookPoster {
+  postJson(url: string, body: string, headers: Record<string, string>): Promise<{ status: number }>;
+}

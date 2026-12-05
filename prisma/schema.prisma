@@ -540,9 +540,11 @@ model InboundMessage {
   classificationPayload Json?
   processedAt           DateTime?            @db.Timestamptz(3)
 
-  handoffStatus   HandoffStatus @default(NOT_REQUIRED)
-  handoffAttempts Int           @default(0)
-  handoffAt       DateTime?     @db.Timestamptz(3)
+  handoffStatus    HandoffStatus @default(NOT_REQUIRED)
+  handoffAttempts  Int           @default(0)
+  /// Destinations already delivered ("webhook", "email"), so a retry never re-sends to them.
+  handoffDelivered String[]      @default([])
+  handoffAt        DateTime?     @db.Timestamptz(3)
 
   createdAt DateTime @default(now()) @db.Timestamptz(3)
 

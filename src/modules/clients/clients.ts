@@ -52,6 +52,11 @@ export async function setClientStatus(t: Tenant, input: ClientStatusInput, actor
         missing: ['forwardingEmail|forwardingWebhookUrl'],
       });
     }
+    if (input.status === 'ACTIVE' && before.forwardingWebhookUrl && !before.webhookSecretEnc) {
+      throw new PreconditionError('Generate a webhook signing secret (POST /clients/:clientId/webhook-secret) before activating', {
+        missing: ['webhookSecret'],
+      });
+    }
 
     const after = await db.client.update({ where: { id: clientId }, data: { status: input.status } });
     await recordAudit(db, {

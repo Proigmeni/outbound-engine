@@ -36,6 +36,7 @@ export class NodemailerTransport implements MailTransport {
       date: new Date(),
       ...(email.inReplyTo ? { inReplyTo: email.inReplyTo } : {}),
       ...(email.references?.length ? { references: email.references } : {}),
+      ...(email.replyTo ? { replyTo: email.replyTo } : {}),
     })
       .compile()
       .build();

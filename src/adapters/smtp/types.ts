@@ -17,6 +17,7 @@ export interface OutboundEmail {
   messageId: string;
   inReplyTo?: string;
   references?: string[];
+  replyTo?: string;
 }
 
 /**

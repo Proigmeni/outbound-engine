@@ -33,3 +33,13 @@ export class MockWebFetcher implements WebFetcher {
     for (const [path, html] of Object.entries(pages)) this.pages.set(`${origin}${path}`, { body: html });
   }
 }
+
+/** Records webhook deliveries; answers with `status` (default 200). */
+export class MockWebhookPoster {
+  readonly posts: Array<{ url: string; body: string; headers: Record<string, string> }> = [];
+  status = 200;
+  async postJson(url: string, body: string, headers: Record<string, string>): Promise<{ status: number }> {
+    this.posts.push({ url, body, headers });
+    return { status: this.status };
+  }
+}

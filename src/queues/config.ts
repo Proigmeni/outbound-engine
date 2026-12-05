@@ -95,4 +95,5 @@ export const SCHEDULES: ReadonlyArray<{ id: string; queue: QueueName; name: stri
   { id: 'send-reconciler', queue: QUEUES.maintenance, name: 'send-reconciler', everyMs: 5 * MIN },
   { id: 'bounce-breaker', queue: QUEUES.maintenance, name: 'bounce-breaker', everyMs: 15 * MIN },
   { id: 'lead-pipeline-sweep', queue: QUEUES.maintenance, name: 'lead-pipeline-sweep', everyMs: 15 * MIN },
+  { id: 'inbound-sweep', queue: QUEUES.maintenance, name: 'inbound-sweep', everyMs: 5 * MIN },
 ];

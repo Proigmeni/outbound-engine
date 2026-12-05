@@ -2,7 +2,7 @@ import { IcemailAdapter, ManualInfraAdapter, type InfraProviderAdapter } from '.
 import { ImapFlowReader, type MailboxReader } from './adapters/imap/index.js';
 import { MockLlmClient, OpenAiCompatibleClient, type LlmClient } from './adapters/llm/index.js';
 import { MillionVerifier, MockVerifier, type EmailVerifier } from './adapters/verification/index.js';
-import { SafeWebFetcher, type WebFetcher } from './adapters/web/index.js';
+import { SafeWebFetcher, type WebFetcher, type WebhookPoster } from './adapters/web/index.js';
 import { bullJobQueue, type JobQueue } from './queues/index.js';
 import { NodeDnsResolver, type DnsResolver } from './adapters/dns/index.js';
 import { createNotifier, type OperatorNotifier } from './adapters/notifier/index.js';
@@ -25,6 +25,7 @@ export interface Deps {
   verifier: EmailVerifier;
   llm: LlmClient;
   web: WebFetcher;
+  webhooks: WebhookPoster;
   jobs: JobQueue;
   now: () => Date;
 }
@@ -42,7 +43,10 @@ export function depsFromEnv(): Deps {
     ]),
     verifier: verifierFromEnv(),
     llm: llmFromEnv(),
-    web: new SafeWebFetcher({ userAgent: env().RESEARCH_USER_AGENT }),
+    ...(() => {
+      const fetcher = new SafeWebFetcher({ userAgent: env().RESEARCH_USER_AGENT });
+      return { web: fetcher, webhooks: fetcher };
+    })(),
     jobs: bullJobQueue,
     now: () => new Date(),
   };
@@ -76,7 +80,8 @@ function llmFromEnv(): LlmClient {
           steps: steps.map((s) => ({ stepNumber: s.step, body: `Hi there,\n\nMock draft for step ${s.step}.\n\nAlex` })),
         };
       })
-      .on('draft-step', () => ({ subject: 'Quick question', body: 'Hi there,\n\nMock regenerated draft.\n\nAlex' }));
+      .on('draft-step', () => ({ subject: 'Quick question', body: 'Hi there,\n\nMock regenerated draft.\n\nAlex' }))
+      .on('classify-reply', () => ({ classification: 'OTHER', confidence: 1, reason: 'mock LLM: every reply needs a human' }));
   }
   if (!e.LLM_API_KEY || !e.LLM_MODEL) throw new Error('LLM_API_KEY and LLM_MODEL are required when LLM_PROVIDER=openai-compatible');
   return new OpenAiCompatibleClient({ baseUrl: e.LLM_BASE_URL, apiKey: e.LLM_API_KEY, model: e.LLM_MODEL, jsonMode: e.LLM_JSON_MODE });

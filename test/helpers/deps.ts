@@ -3,7 +3,7 @@ import { MockMailboxReader } from '../../src/adapters/imap/index.js';
 import { MockDnsResolver } from '../../src/adapters/dns/index.js';
 import { MockLlmClient } from '../../src/adapters/llm/index.js';
 import { MockVerifier } from '../../src/adapters/verification/index.js';
-import { MockWebFetcher } from '../../src/adapters/web/index.js';
+import { MockWebFetcher, MockWebhookPoster } from '../../src/adapters/web/index.js';
 import type { JobPayloads, JobQueue, QueueName } from '../../src/queues/index.js';
 import { MockNotifier } from '../../src/adapters/notifier/index.js';
 import { MockMailTransport } from '../../src/adapters/smtp/index.js';
@@ -18,6 +18,7 @@ export interface MockDeps extends Deps {
   verifier: MockVerifier;
   llm: MockLlmClient;
   web: MockWebFetcher;
+  webhooks: MockWebhookPoster;
   jobs: MockJobQueue;
   clock: { now: Date; advanceDays(days: number): void };
 }
@@ -54,6 +55,7 @@ export function mockDeps(start = new Date('2026-03-02T15:00:00Z')): MockDeps {
     verifier: new MockVerifier(),
     llm: new MockLlmClient(),
     web: new MockWebFetcher(),
+    webhooks: new MockWebhookPoster(),
     jobs: new MockJobQueue(),
     now: () => clock.now,
     clock,

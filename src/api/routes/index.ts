@@ -4,6 +4,7 @@ import { campaignRoutes } from './campaigns.js';
 import { clientAdminRoutes, clientRoutes } from './clients.js';
 import { infraRoutes } from './infra.js';
 import { draftRoutes } from './drafts.js';
+import { inboundRoutes } from './inbound.js';
 import { leadRoutes } from './leads.js';
 import { suppressionRoutes } from './suppressions.js';
 
@@ -13,4 +14,4 @@ import { suppressionRoutes } from './suppressions.js';
  * is mounted under /clients/:clientId, and gets its scoped db from `tenantOf(req)`.
  */
 export const routes: FastifyPluginAsync<AdminRouteOptions>[] = [clientAdminRoutes];
-export const tenantRoutes: FastifyPluginAsync<TenantRouteOptions>[] = [clientRoutes, suppressionRoutes, campaignRoutes, infraRoutes, leadRoutes, draftRoutes];
+export const tenantRoutes: FastifyPluginAsync<TenantRouteOptions>[] = [clientRoutes, suppressionRoutes, campaignRoutes, infraRoutes, leadRoutes, draftRoutes, inboundRoutes];
